@@ -10,12 +10,11 @@ Parsers = "69de0a69-1ddd-5017-9359-2bf0b02dc9f0"
 WasmBuilder = "c3e9a8f2-6b1d-4f7a-8e25-1a9d3b7c4e60"
 
 [sources]
-IRStructurizer = {rev = "0c96648625e053b519fed8b88f9c5218241be626", url = "https://github.com/maleadt/IRStructurizer.jl"}
 WasmBuilder = {path = "../WasmBuilder"}
 
 [compat]
 Binaryen_jll = "0.130.0"
-IRStructurizer = "0.7"
+IRStructurizer = "0.8"
 Parsers = "3"
 WasmBuilder = "0.1.1"
 julia = "1.12, 1.13"
