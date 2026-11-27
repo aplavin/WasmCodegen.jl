@@ -1,7 +1,8 @@
 # The text of exceptions of types not known at compile time. In a closed world, a caught
 # exception (`catch e`) is an `Any`, and `showerror(io, e)` or `sprint(showerror, e)` of it is
-# a dynamic call: `showerror_any` shows the exceptions of Base whose message is text, each
-# as Base shows it, by testing for their types. Needs `Errno` (`staging.jl`) before it.
+# a dynamic call (compiled as `Host.showerror_dynamic`'s): `showerror_any` shows the exceptions
+# of Base whose message is text, each as Base shows it, by testing for their types. Needs
+# `Errno` (`staging.jl`) before it.
 
 "`showerror(io, e)` of an exception `e` of type `T` (a case of `by_type`): `true`."
 @noinline showerror_as(@nospecialize(e), @nospecialize(io), ::Type{T}) where {T} =

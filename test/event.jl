@@ -137,7 +137,7 @@ function arenas_restored()::Int32
     return S.load32(S.RECORD_USED) == r0 && S.load32(S.DATA_USED) == d0 ? Int32(1) : Int32(0)
 end
 
-## the text of caught exceptions (in a closed world, no `sprint(showerror, ::Any)`)
+## the text of caught exceptions: `error_text`, and `showerror` of an `Any`, compiled as it
 
 const ERRORS = Any[SystemError("opening file /tmp/missing", 2), ErrorException("plain"),
                    SystemError("opening", 2, "/tmp/missing"), SystemError("writing file /tmp/output", 28),
@@ -153,6 +153,13 @@ const ERRORS = Any[SystemError("opening file /tmp/missing", 2), ErrorException("
 function error_texts()::Int32
     for e in ERRORS
         println(Core.stdout, H.error_text(e))
+    end
+    return Int32(0)
+end
+# and by `showerror` itself, of each as of a type not known at compile time
+function showerror_texts()::Int32
+    for e in ERRORS
+        println(Core.stdout, sprint(showerror, e))
     end
     return Int32(0)
 end
@@ -279,6 +286,10 @@ using .EventTests: EventTests as EV
     @test ("julia_io", "timer_start") in imports && ("julia_io", "poll") in imports
     # the text of caught exceptions: as `showerror` shows them natively
     @test run_ev(EV.error_texts; rettype=Int32) == 0
+    @test LAST_OUTPUT[] == join([EV.native(sprint)(showerror, e) * "\n" for e in EV.ERRORS])
+    # and by `showerror`: the same, a call the verifier does not report
+    c = WasmCodegen.compile(EV.showerror_texts, (); config=WasmCodegen.Config(host=:wasi, host_extensions=[:julia_io], verify=:error))
+    @test wasm_run(c, "showerror_texts"; rettype=Int32, preopens=pre, wasi_env=Dict("EVENT_DIR" => dir)) == 0
     @test LAST_OUTPUT[] == join([EV.native(sprint)(showerror, e) * "\n" for e in EV.ERRORS])
 
     # without the extension (and for JavaScript): unsupported, naming it

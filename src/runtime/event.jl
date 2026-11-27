@@ -187,9 +187,10 @@ end
     error_text(e) -> String
 
 The text `showerror` shows for the exception `e`, of any type: in a closed world a caught
-exception is of no known type, and `sprint(showerror, e)` is a dynamic call. By its type
-(`by_type`), the `showerror` of the type where the module can compile it, else
-`showerror_any`'s (the runtime's and Base's usual exceptions).
+exception is of no known type, and `showerror(io, e)` of it is a dynamic call (the code
+generator compiles it as `showerror_dynamic`'s, this text). By its type (`by_type`), the
+`showerror` of the type where the module can compile it, else `showerror_any`'s (the runtime's
+and Base's usual exceptions).
 """
 function error_text(@nospecialize(e))
     e isa HostCallError && return sprint(showerror, e::HostCallError)
@@ -199,6 +200,14 @@ function error_text(@nospecialize(e))
     Runtime.by_type(showerror_as, e, io) || showerror_any(io, e)
     return String(take!(io))
 end
+
+"""
+    showerror_dynamic(io, e)
+
+`showerror(io, e)` of an exception `e` of a type not known at compile time, a dynamic call the
+code generator compiles as this call (`dynamic_showerror`): `error_text(e)`.
+"""
+showerror_dynamic(io::Base.IO, @nospecialize(e)) = (print(io, error_text(e)); nothing)
 
 # a SystemError as Base shows it (`showerror_any` does not know its `extrainfo`, of any type
 # in Base): its `extrainfo` is shown when it is a string or an integer

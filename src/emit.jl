@@ -1187,6 +1187,17 @@ end
 
 ## calls
 
+"""
+    dynamic_showerror(f, argtypes) -> Bool
+
+Whether a dynamic call of `f` with arguments of types `argtypes` is `showerror(io, e)` of a
+stream: of an exception of a type not known at compile time (`catch e`), which the module
+compiles as a call of `Runtime.Host.showerror_dynamic` (`emit_call!`; and the verifier does not
+report it, `verify_trim`).
+"""
+dynamic_showerror(@nospecialize(f), argtypes::Vector{Any}) =
+    f === Base.showerror && length(argtypes) == 2 && argtypes[1] isa Type && argtypes[1] <: Base.IO
+
 function emit_call!(fc::FnCtx, ex::Expr, @nospecialize(typ))
     f = operand(fc, ex.args[1])
     (f isa CGVal && isconstant(f)) ||
@@ -1205,6 +1216,9 @@ function emit_call!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         # an error path whose call was not resolved
         unreachable!(fc.b)
         return bottom()
+    elseif all(a -> a isa CGVal, args) && dynamic_showerror(fv, Any[a.typ for a in args])
+        r = call_runtime!(fc, Runtime.Host.showerror_dynamic, CGVal[args[1], convert_repr(fc, args[2], Any)])
+        return convert_repr(fc, r, typ)
     else
         unsupported("a dynamic call of ", fv, " with argument types (",
                     join([a isa CGVal ? diagnostic_string(a.typ) : "?" for a in args], ", "), ")")

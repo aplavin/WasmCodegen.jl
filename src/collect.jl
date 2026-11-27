@@ -376,6 +376,16 @@ function callee_compiled(d, code::IdDict{Core.MethodInstance,Core.CodeInstance},
     return callee !== nothing && haskey(code, callee)
 end
 
+# whether the error is the unresolved call `showerror(io, e)` that the module compiles as a call
+# of the runtime (`dynamic_showerror`)
+function showerror_call(d)
+    d.desc == "unresolved call" || return false
+    st = d.codeinfo.code[d.stmtidx]
+    Meta.isexpr(st, :call) || return false
+    types = Any[CC.argextype(a, d.codeinfo, d.sptypes) for a in st.args]
+    return dynamic_showerror(CC.singleton_type(types[1]), Any[CC.widenconst(t) for t in types[2:end]])
+end
+
 """
     verify_trim(io, codeinfos, entries, replacement, onlywarn; world, extensions=())
 
@@ -392,7 +402,8 @@ what is left of the bookkeeping below is for code that still reaches a native me
 replacement replaces (as `Runtime.original` does). The callees the verifier looks up by a
 call's types among native code instances (finalizers, `@cfunction`s, `Threads.@threads` loop
 bodies) are looked up among the module's, by its interpreter in `world` with the overlay
-tables of `extensions` (`callee_compiled`).
+tables of `extensions` (`callee_compiled`). The dynamic call `showerror(io, e)` of an exception
+of a type not known at compile time is not reported: the module compiles it (`showerror_call`).
 """
 function verify_trim(io::IO, codeinfos::Vector{Any}, entries::Vector{Core.MethodInstance},
                      replacement::Replacements, onlywarn::Bool; world::UInt, extensions=())
@@ -404,7 +415,7 @@ function verify_trim(io::IO, codeinfos::Vector{Any}, entries::Vector{Core.Method
     filter!(errors) do e
         d = e.second
         d isa TV.CallMissing || return true
-        callee_compiled(d, code, interp) && return false
+        (callee_compiled(d, code, interp) || showerror_call(d)) && return false
         mi = CC.get_ci_mi(d.codeinst)
         return !(mi in native_only ||
                  ((only_if_reached(mi) || compile_time_instance(mi) || replacement(mi) !== nothing) &&
