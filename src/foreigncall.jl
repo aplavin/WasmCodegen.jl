@@ -63,44 +63,30 @@ end
 "The libraries of WasmCodegen's own host imports: a `ccall` of one is a call of a Wasm import."
 const IMPORT_LIBRARIES = ("wasi_snapshot_preview1", "julia_io", "julia_task")
 
-# the types of the arguments and results of WasmCodegen's own host imports
-const IMPORT_SCALARS = (Int32, UInt32, Int64, UInt64)
-
 """
     emit_import_ccall!(fc, lib, name, ex, args, typ) -> CGVal
 
 `ccall((name, lib), RT, (ArgT...), args...)` of a host library, WasmCodegen's own
 (`IMPORT_LIBRARIES`) or one the program declared (`Config(import_libraries)`): a call of the
-Wasm import `lib.name`. A declared one's is a call by the C ABI (`emit_c_call!`). WasmCodegen's
-own take 32- and 64-bit integers (and return one, or `Cvoid`); WASI's functions are imported only
-by modules for WASI (`Config(host = :wasi)`), which have the linear memory their pointers
-address.
+Wasm import `lib.name` by the C ABI (`emit_c_call!`). WasmCodegen's own take and return
+integers (their pointers are offsets of the runtime's part of WASI's memory); WASI's functions
+are imported only by modules for WASI (`Config(host = :wasi)`), which have that memory.
 """
 function emit_import_ccall!(fc::FnCtx, lib::String, name::Symbol, ex::Expr, args::Vector{Any}, @nospecialize(typ))
-    lib in IMPORT_LIBRARIES || return emit_c_call!(fc, lib, name, lib, ex, args, typ)
-    # (an extension of the host: only for a module that asks for it)
-    lib == "julia_io" && !(fc.cgm.config.host === :wasi && :julia_io in fc.cgm.config.host_extensions) &&
-        unsupported("the host's events (`sleep`: the `julia_io` import ", name,
-                    ", `js/julia_io.mjs`), for `Config(host = :wasi, host_extensions = [:julia_io])`")
-    lib == "julia_task" && fc.cgm.config.tasks !== :jspi &&
-        unsupported("the task switch `julia_task.", name, "` (`js/julia_task.mjs`), for `Config(tasks = :jspi)`")
-    lib == "wasi_snapshot_preview1" && fc.cgm.config.host !== :wasi &&
-        unsupported("the WASI function ", name, " in a module for JavaScript (file IO, the environment and ",
-                    "the like need `Config(host = :wasi)`)")
-    RT = ex.args[2]
-    ATs = ex.args[3]::Core.SimpleVector
-    (RT === Cvoid || RT in IMPORT_SCALARS) && all(T -> T in IMPORT_SCALARS, ATs) ||
-        error("WasmCodegen: the host import $lib.$name has a type other than Int32, UInt32, Int64, " *
-              "UInt64 (or Cvoid as its result): $RT ($(join(ATs, ", ")))")
-    # (its pointers are offsets of the runtime's part of the memory: `Runtime.Staging`)
-    staging_memory!(fc.cgm)
-    vals = CGVal[convert_repr(fc, a::CGVal, T) for (a, T) in zip(args, ATs)]
-    wt(T) = sizeof(T) == 8 ? I64 : I32
-    params = ValType[wt(T) for T in ATs]
-    results = RT === Cvoid ? ValType[] : ValType[wt(RT)]
-    foreach(v -> push_val!(fc, v), vals)
-    call!(fc.b, add_import!(fc.cgm.mod, lib, String(name), params, results))
-    return RT === Cvoid ? ghost(Nothing, nothing) : pop_val!(fc, RT)
+    if lib in IMPORT_LIBRARIES
+        # (an extension of the host: only for a module that asks for it)
+        lib == "julia_io" && !(fc.cgm.config.host === :wasi && :julia_io in fc.cgm.config.host_extensions) &&
+            unsupported("the host's events (`sleep`: the `julia_io` import ", name,
+                        ", `js/julia_io.mjs`), for `Config(host = :wasi, host_extensions = [:julia_io])`")
+        lib == "julia_task" && fc.cgm.config.tasks !== :jspi &&
+            unsupported("the task switch `julia_task.", name, "` (`js/julia_task.mjs`), for `Config(tasks = :jspi)`")
+        lib == "wasi_snapshot_preview1" && fc.cgm.config.host !== :wasi &&
+            unsupported("the WASI function ", name, " in a module for JavaScript (file IO, the environment and ",
+                        "the like need `Config(host = :wasi)`)")
+        # (the memory their pointers address: `Runtime.Staging`)
+        staging_memory!(fc.cgm)
+    end
+    return emit_c_call!(fc, lib, name, lib, ex, args, typ)
 end
 
 "The Julia function `Config(foreign_functions)` gives for `ccall((name, lib), ...)`, or nothing."

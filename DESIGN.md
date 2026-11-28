@@ -646,7 +646,9 @@ native code does.
   and stack (section 11). A module for `:wasi` has WASI's memory, 32-bit, so its imports take scalars only (a pointer, a
   struct by value of more than a scalar or varargs is an unsupported construct). (A module that
   may have the memory of C calls exports it as a WASI module does, so its entry points cannot
-  be named `memory` or `_initialize`, which a host takes for WASI's.)
+  be named `memory` or `_initialize`, which a host takes for WASI's.) WasmCodegen's own imports
+  (WASI's, `julia_io`'s, `julia_task`'s) are calls of the same kind, of integers: their
+  pointers are offsets of WASI's memory.
 
   The test runner (`test/runner.mjs`) runs `:js` modules with `js/julia.mjs` and `:wasi`
   ones with Node's `node:wasi`; `WASMCODEGEN_TEST_HOST=wasi` runs the suite for WASI.

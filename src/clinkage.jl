@@ -1,8 +1,9 @@
 # Calls by the C ABI of wasm64: a `ccall` of a library of the C module the module is linked
 # with (`Config(c_linkage)`, `CLinkage`: a C library compiled to Wasm separately, for wasm64,
 # emscripten's `-m64`) or of a library of the host's (`Config(import_libraries)`: functions of
-# JavaScript) is a call of a Wasm import (`import_module.name`, `lib.name`) passing its
-# arguments as the C ABI of wasm64 does (clang's `WebAssemblyABIInfo`):
+# JavaScript; and WasmCodegen's own, `IMPORT_LIBRARIES`) is a call of a Wasm import
+# (`import_module.name`, `lib.name`) passing its arguments as the C ABI of wasm64 does (clang's
+# `WebAssemblyABIInfo`):
 #
 # - integers of up to 32 bits and `Bool` are `i32`s (small ones extended as their type's
 #   signedness says: an enum's by its integer type), 64-bit integers `i64`s, `Float32` and
