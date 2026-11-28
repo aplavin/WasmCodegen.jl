@@ -67,9 +67,9 @@ function compile_in_world(entries::Vector{Entry}, config::Config, validate::Bool
     check_import_libraries(config)
     check_foreign_functions(config)
     check_c_linkage(config)
-    # (and a JavaScript module that may pass bytes to its declared imports exports its memory as
-    # WASI's: a host takes an `_initialize` with it for WASI's, `js/julia.mjs`)
-    reserved = config.host === :wasi || !isempty(config.import_libraries)
+    # (and a JavaScript module that may have the memory of C calls exports it as WASI's: a host
+    # takes an `_initialize` with it for WASI's, `js/julia.mjs`)
+    reserved = config.host === :wasi || !isempty(config.import_libraries) || config.c_linkage !== nothing
     for e in entries
         reserved && e.name in WASI_EXPORTS &&
             throw(ArgumentError("the entry point $(e.f) is exported as \"$(e.name)\", a name WASI reserves: give it another (`Entry(f, argtypes; name)`)"))
@@ -231,7 +231,7 @@ function emit_module(w::ClosedWorld, mis::Vector{Core.MethodInstance}, entries::
     end
     if config.optimize !== nothing
         t = time_ns()
-        # (memory64 for the memory of a C module, `Config(c_linkage)`)
+        # (memory64 for the memory of C calls, `c_memory!`)
         memory64 = cgm.mod.memory !== nothing && cgm.mod.memory.index64
         bytes = wasm_opt(bytes, memory64 ? `$(config.optimize) --enable-memory64` : config.optimize)
         config.progress && progress(config, "optimize", t, length(bytes), " bytes after wasm-opt ",

@@ -105,7 +105,7 @@ function wasm_run(c, name::String, args...; rettype, wasi_env=nothing, wasi_args
     leaves = reduce(vcat, [arg_leaves(a) for a in args]; init=Tuple{String,String}[])
     rl = WasmCodegen.layout(c.cgm.types, rettype)
     results = rl.kind === WasmCodegen.Inline ? [wtype_name(l.type) for l in rl.leaves] : String[]
-    req = Dict("id" => id, "wasmId" => wasmid, "wasm" => base64encode(c.bytes), "fn" => name,
+    req = Dict("id" => id, "wasmId" => wasmid, "wasm" => base64encode(c.bytes), "host" => String(c.cgm.config.host), "fn" => name,
                "args" => [Dict("t" => t, "bits" => b) for (t, b) in leaves], "results" => results)
     # (WASI options: a new instance with them)
     if wasi_env !== nothing || wasi_args !== nothing || preopens !== nothing

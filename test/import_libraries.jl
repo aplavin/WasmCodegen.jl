@@ -1,12 +1,14 @@
 # Libraries of host imports a program declares (`Config(import_libraries)`, src/foreigncall.jl):
-# a `ccall` of one is a call of the Wasm import `lib.name`, which a host of the program's own
-# provides; other libraries are C libraries as before (unsupported), and the names of
-# WasmCodegen's own imports cannot be declared.
+# a `ccall` of one is a call of the Wasm import `lib.name` by the C ABI (src/clinkage.jl), which
+# a host of the program's own provides; other libraries are C libraries as before
+# (unsupported), and the names of WasmCodegen's own imports cannot be declared.
 
 implib_add(x::Int32, y::Int64) = ccall((:add, "implib_test"), Int64, (Int32, Int64), x, y)
 implib_note(x::UInt32) = (ccall((:note, "implib_test"), Cvoid, (UInt32,), x); x + UInt32(1))
 implib_both(x::Int32) = implib_add(x, Int64(1)) + ccall((:twice, "implib_other"), UInt64, (UInt64,), UInt64(x))
 implib_float(x::Float64) = ccall((:half, "implib_test"), Float64, (Float64,), x)
+implib_i128(x::Int128) = ccall((:wide, "implib_test"), Cvoid, (Int128,), x)
+implib_any(x) = ccall((:any, "implib_test"), Cvoid, (Any,), x)
 # an import reached only through a case of the runtime: the `showerror` of an exception of the
 # program's, which the host's error text calls by the exception's type
 struct ImplibError <: Exception end
@@ -57,64 +59,193 @@ function run_import_libraries(c, fn, libs, args...)
     return String(resp["r"]), String[x for x in resp["log"]]
 end
 
-# run calls `(fn, args)` of a module with js/julia.mjs, the declared libraries given as
-# JavaScript (`libs`: the source of a function of the host returning the import modules, or of
-# the modules): (the results as strings, the host's log)
-function run_js_bytes(c, libs, calls)
+# run the JavaScript `body` with js/julia.mjs: a module instantiated with the declared libraries
+# given as JavaScript (`libs`: the source of a function of the host returning the import
+# modules), its exports `e`, `host`, `log` (an array of strings, returned) and `call(f)` (a
+# string of `f()`'s result, or `trap: ...` of what it throws): (the log, the module's output)
+function run_host(c, libs, body)
     dir = mktempdir()
     write(joinpath(dir, "m.wasm"), c.bytes)
-    js_arg(a) = a isa Union{Int64,UInt64} ? "$(a)n" : a isa String ? repr(a) : string(a)
     write(joinpath(dir, "run.mjs"), """
     import fs from 'node:fs';
     import { instantiate } from $(repr(WasmCodegen.JS_HOST));
-    const log = [];
+    const log = [], out = [];
     const b64 = (u8) => Buffer.from(u8).toString('base64');
-    const { instance } = await instantiate(fs.readFileSync($(repr(joinpath(dir, "m.wasm")))),
-                                           { imports: $libs });
-    const r = [];
-    $(join(("r.push(String(instance.exports.$fn($(join(map(js_arg, args), ", ")))));" for (fn, args) in calls), "\n"))
-    process.stdout.write(JSON.stringify({ r, log }));
+    let e;
+    const { instance, host } = await instantiate(fs.readFileSync($(repr(joinpath(dir, "m.wasm")))),
+                                                 { imports: $libs, write: (fd, b) => out.push(...b) });
+    e = instance.exports;
+    const call = (f) => { try { return String(f()); } catch (err) { return 'trap: ' + String(err && err.message || err); } };
+    $body
+    process.stdout.write(JSON.stringify({ log, out: new TextDecoder().decode(new Uint8Array(out)) }));
     """)
     resp = JSON.parse(read(`$(node_cmd()) $(joinpath(dir, "run.mjs"))`, String))
-    return String[x for x in resp["r"]], String[x for x in resp["log"]]
+    return String[x for x in resp["log"]], String(resp["out"])
 end
 
-# bytes for the host: `Vector{UInt8}`, `String` and `Memory{UInt8}` arguments of a declared
-# import, passed as the offset and length of a copy in the linear memory
-jsb_pattern(n::Int) = UInt8[(i * 7 + 3) % 256 for i in 1:n]
-jsb_vector(n::Int) = (ccall((:send, "jsb_test"), Cvoid, (Vector{UInt8},), jsb_pattern(n)); n)
-jsb_string(n::Int) = ccall((:text, "jsb_test"), Int32, (String,), repeat("αβc", n))
+# the calls `(fn, args)` of a module's exports with js/julia.mjs (`run_host`): their results as
+# strings, and the log
+function run_js_calls(c, libs, calls)
+    js_arg(a) = a isa Union{Int64,UInt64} ? "$(a)n" : a isa AbstractFloat ? string(Float64(a)) : string(a)
+    log, _ = run_host(c, libs, join(("log.push('r ' + call(() => e.$fn($(join(map(js_arg, args), ", ")))));"
+                                     for (fn, args) in calls), "\n"))
+    return [l[3:end] for l in log if startswith(l, "r ")], [l for l in log if !startswith(l, "r ")]
+end
+
+# pointers for the host: arrays, strings, out-parameters, structs by value and variadic
+# arguments of a declared import, passed by the C ABI (its pointers addresses in the module's
+# memory, of copies written back after the call)
+jsp_pattern(n::Int) = UInt8[(i * 7 + 3) % 256 for i in 1:n]
+jsp_send(n::Int) = (ccall((:send, "jsp_test"), Cvoid, (Ptr{UInt8}, Csize_t), jsp_pattern(n), n); n)
+jsp_text(n::Int) = (s = repeat("αβc", n); ccall((:text, "jsp_test"), Int32, (Cstring, Csize_t), s, sizeof(s)))
 # (a vector whose first byte is not its memory's: deleted at the front)
-jsb_offset(n::Int) = (v = jsb_pattern(n + 3); deleteat!(v, 1:3); ccall((:send, "jsb_test"), Cvoid, (Vector{UInt8},), v); n)
-function jsb_mixed(n::Int)
+jsp_offset(n::Int) = (v = jsp_pattern(n + 3); deleteat!(v, 1:3); ccall((:send, "jsp_test"), Cvoid, (Ptr{UInt8}, Csize_t), v, n); n)
+function jsp_mixed(n::Int)
     m = Memory{UInt8}(undef, 3)
     m[1] = 0x01; m[2] = 0x02; m[3] = 0xff
-    return ccall((:mixed, "jsb_test"), Int64, (Int32, Vector{UInt8}, String, Int64, Memory{UInt8}),
-                 Int32(-7), jsb_pattern(n), "x", Int64(n), m)
+    return ccall((:mixed, "jsp_test"), Int64, (Int32, Ptr{UInt8}, Csize_t, Cstring, Int64, Ptr{UInt8}),
+                 Int32(-7), jsp_pattern(n), n, "x", Int64(n), m)
 end
 # (of a library named as an Object's property; a string that starts with U+FEFF)
-jsb_bom(n::Int) = ccall((:text, "constructor"), Int32, (String,), string('\ufeff', "ab", n))
-jsb_ints(v::Vector{Int}) = ccall((:send, "jsb_test"), Cvoid, (Vector{Int},), v)
-jsb_ptr(v::Vector{UInt8}) = GC.@preserve v ccall((:send, "jsb_test"), Cvoid, (Ptr{UInt8},), pointer(v))
+jsp_bom(n::Int) = (s = string('﻿', "ab", n); ccall((:text, "constructor"), Int32, (Cstring, Csize_t), s, sizeof(s)))
+# arrays of other elements, read and written by the host (each written back)
+function jsp_typed(n::Int)
+    f = Float32[i / 4 for i in 1:n]
+    d = [i * 1.5 for i in 1:n]
+    h = Int16[i * 10 - 7 for i in 1:n]
+    k = Int64[i^3 for i in 1:n]
+    s = ccall((:typed, "jsp_test"), Float64, (Ptr{Float32}, Ptr{Float64}, Ptr{Int16}, Ptr{Int64}, Csize_t), f, d, h, k, n)
+    ok = f == Float32[i / 2 for i in 1:n] && d == [i * 1.5 + 1 for i in 1:n] && h == Int16[7 - i * 10 for i in 1:n] &&
+         k == Int64[i^3 + 1 for i in 1:n]
+    return ok ? s : -1.0
+end
+# arrays and an out-parameter the host fills
+function jsp_fill(n::Int)
+    v = zeros(n)
+    r = Ref{Int32}(0)
+    ccall((:fill, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t, Ref{Int32}), v, n, r)
+    return v == [i * 0.5 for i in 1:n] && r[] == n ? n : -1
+end
+# a pointer the host returns into an argument: into the object
+function jsp_find(n::Int)
+    v = collect(1.0:n)
+    q = ccall((:find, "jsp_test"), Ptr{Float64}, (Ptr{Float64}, Csize_t, Float64), v, n, 3.0)
+    return GC.@preserve v (unsafe_store!(q, -1.0); Int(q - pointer(v)) + 1000 * Int(v[3] == -1.0))
+end
+# structs by value: the address of a copy, and a result by sret
+struct JspVec3
+    x::Float64
+    y::Float64
+    z::Float64
+end
+jsp_cross(a::Float64) = ccall((:cross, "jsp_test"), JspVec3, (JspVec3, JspVec3), JspVec3(a, 0, 0), JspVec3(0, 1, 0))
+jsp_vsum(a::Int32, b::Float64) = @ccall "jsp_test".vsum(2::Cint; a::Int32, b::Float64)::Float64
+jsp_float(x::Float32) = ccall((:half, "jsp_test"), Float32, (Float32,), x)
+# a call whose copies the module's memory cannot grow to hold: an OutOfMemoryError, as for the
+# C module's heap
+function jsp_oom(n::Int)
+    v = fill(0x01, n)
+    try
+        ccall((:send, "jsp_test"), Cvoid, (Ptr{UInt8}, Csize_t), v, n)
+        return 0
+    catch e
+        return e isa OutOfMemoryError ? 1 : 2
+    end
+end
 
-const JSB_LIB = """(host) => ({ jsb_test: {
-  send: (p, n) => { log.push(`send \${p} \${n} ` + b64(host.bytes(p, n))); },
-  text: (p, n) => { const s = host.string(p, n); log.push(`text \${p} \${n} ` + s); return s.length; },
-  mixed: (a, p1, n1, p2, n2, k, p3, n3) => {
-    log.push(`mixed \${a} \${k} \${p1} \${n1} \${p2} \${n2} \${p3} \${n3} ` +
-             [host.bytes(p1, n1), host.bytes(p2, n2), host.bytes(p3, n3)].map(b64).join(' '));
-    return BigInt(n1 + n2 + n3) + k;
-  },
-} })"""
+const JSP_LIB = """(host) => {
+  const n = (x) => Number(x);
+  const f32 = (p, k) => new Float32Array(host.bytes(p, 4 * n(k)).buffer, n(p), n(k));
+  const f64 = (p, k) => new Float64Array(host.bytes(p, 8 * n(k)).buffer, n(p), n(k));
+  const cstr = (p) => { let k = 0; while (host.bytes(n(p) + k, 1)[0] !== 0) k++; return host.string(p, k); };
+  return { jsp_test: {
+    send: (p, k) => { log.push(`send \${n(p) % 16} \${k} ` + b64(host.bytes(p, k))); },
+    text: (p, k) => { const s = host.string(p, k); log.push(`text \${k} ` + s); return s.length; },
+    mixed: (a, p1, k1, p2, k, p3) => {
+      log.push(`mixed \${a} \${k1} \${k} ` + [b64(host.bytes(p1, k1)), cstr(p2), b64(host.bytes(p3, 3))].join(' '));
+      return BigInt(n(k1) + cstr(p2).length + 3) + k;
+    },
+    typed: (pf, pd, ph, pk, k) => {
+      const f = f32(pf, k), d = f64(pd, k), h = new Int16Array(host.bytes(ph, 2 * n(k)).buffer, n(ph), n(k)),
+            q = new BigInt64Array(host.bytes(pk, 8 * n(k)).buffer, n(pk), n(k));
+      let s = 0;
+      for (let i = 0; i < n(k); i++) {
+        s += f[i] + d[i] + h[i] + Number(q[i]);
+        f[i] *= 2; d[i] += 1; h[i] = -h[i]; q[i] += 1n;
+      }
+      return s;
+    },
+    fill: (p, k, r) => { const v = f64(p, k); for (let i = 0; i < n(k); i++) v[i] = (i + 1) * 0.5; new Int32Array(host.bytes(r, 4).buffer, n(r), 1)[0] = n(k); },
+    find: (p, k, x) => { const v = f64(p, k); return p + 8n * BigInt(v.indexOf(x)); },
+    cross: (ret, pa, pb) => {
+      const a = f64(pa, 3), b = f64(pb, 3), r = f64(ret, 3);
+      r[0] = a[1] * b[2] - a[2] * b[1]; r[1] = a[2] * b[0] - a[0] * b[2]; r[2] = a[0] * b[1] - a[1] * b[0];
+    },
+    vsum: (k, buf) => new Int32Array(host.bytes(buf, 4).buffer, n(buf), 1)[0] + f64(n(buf) + 8, 1)[0],
+    half: (x) => x / 2,
+  } };
+}"""
 
-# the calls logged by JSB_LIB: (name, the integers, the byte arguments)
-function jsb_log(line)
+# the calls logged by JSP_LIB: (name, the integers, the bytes or the text)
+function jsp_log(line)
     w = split(line, ' ')
     name = w[1]
-    nbytes = name == "send" ? 1 : name == "mixed" ? 3 : 0
-    name == "text" && return (name, parse.(Int, w[2:3]), join(w[4:end], ' '))
-    nints = length(w) - 1 - nbytes
-    return (name, parse.(Int, w[2:1+nints]), [base64decode(x) for x in w[2+nints:end]])
+    name == "text" && return (name, parse.(Int, w[2:2]), join(w[3:end], ' '))
+    name == "send" && return (name, parse.(Int, w[2:3]), [base64decode(w[4])])
+    return (name, parse.(Int, w[2:4]), [base64decode(w[5]), Vector{UInt8}(w[6]), base64decode(w[7])])
+end
+
+# an import given a pointer calls exports making calls with pointers of their own, nested: each
+# call's copies are its own (the inner one copies `JSP_SHARED` again, and the outer call's
+# write-back is the last), and a call a Julia exception leaves releases its frame
+const JSP_SHARED = zeros(4)
+function jsp_inner(x::Float64)
+    ccall((:scale, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t, Float64), JSP_SHARED, 4, x)
+    return sum(JSP_SHARED)
+end
+jsp_boom() = error("inner")
+jsp_inner_throw(x::Float64) = (ccall((:throwing, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t), JSP_SHARED, 4); x)
+function jsp_outer(n::Int)
+    JSP_SHARED .= 1.0:4.0
+    v = collect(1.0:n)
+    caught = try
+        ccall((:outer, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t, Ptr{Float64}), v, n, JSP_SHARED)
+        false
+    catch
+        true
+    end
+    return Int(caught) + 2 * Int(v == [100.0; 2.0:n]) + 4 * Int(JSP_SHARED == [7.0, 2.0, 3.0, 4.0])
+end
+const JSP_NESTED = """(host) => {
+  const f64 = (p, k) => new Float64Array(host.bytes(p, 8 * Number(k)).buffer, Number(p), Number(k));
+  return { jsp_test: {
+    scale: (p, k, x) => { const v = f64(p, k); for (let i = 0; i < Number(k); i++) v[i] *= x; },
+    throwing: (p, k) => { f64(p, k)[0] = -1; e.jsp_boom(); },
+    outer: (pv, k, ps) => {
+      const s = e.jsp_inner(10.0);
+      try { e.jsp_inner_throw(1.0); } catch { log.push('caught'); }
+      log.push(`inner \${s} \${f64(ps, 4).join(',')}`);
+      f64(pv, k)[0] = s; f64(ps, 4)[0] = 7;
+    },
+    trap_outer: (p, k) => { log.push(call(() => e.jsp_trap_inner(1n))); f64(p, k)[0] = 1; },
+  } };
+}"""
+# (a module where nothing catches: a call that traps leaves its frame open, under those of later
+# calls; a call that returns to find a frame it did not open, its nested call having trapped and
+# the host gone on, is an error)
+function jsp_trap_inner(n::Int)
+    v = Any[1.0]
+    GC.@preserve v ccall((:scale, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t, Float64), Ptr{Float64}(pointer(v)), 0, 1.0)
+    return n
+end
+jsp_trap_outer(n::Int) = (v = zeros(n); ccall((:trap_outer, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t), v, n); sum(v))
+jsp_after(x::Float64) = (JSP_SHARED .= x; jsp_inner(2.0))
+
+jsp_unsupported(f, at; config) = try
+    WasmCodegen.compile(f, at; config)
+    nothing
+catch e
+    e isa WasmCodegen.UnsupportedConstructs ? sprint(showerror, e) : rethrow()
 end
 
 @testset "an export that throws, called in a handler" begin
@@ -124,70 +255,103 @@ end
     @test run_import_libraries(c, "implib_reentrant", libs) == ("1", ["caught"])
 end
 
-@testset "bytes for the host" begin
-    entries = [(jsb_vector, (Int,)), (jsb_string, (Int,)), (jsb_offset, (Int,)), (jsb_mixed, (Int,))]
-    c = WasmCodegen.compile(entries; config = WasmCodegen.Config(import_libraries = ["jsb_test"]))
-    @test import_list(c) == [("jsb_test", "mixed", ValType[I32, I32, I32, I32, I32, I64, I32, I32], ValType[I64]),
-                             ("jsb_test", "send", ValType[I32, I32], ValType[]),
-                             ("jsb_test", "text", ValType[I32, I32], ValType[I32])]
-    @test c.cgm.mod.memory !== nothing
+@testset "pointers for the host" begin
+    entries = [(jsp_send, (Int,)), (jsp_text, (Int,)), (jsp_offset, (Int,)), (jsp_mixed, (Int,)), (jsp_typed, (Int,)),
+               (jsp_fill, (Int,)), (jsp_find, (Int,)), (jsp_cross, (Float64,)), (jsp_vsum, (Int32, Float64)),
+               (jsp_float, (Float32,))]
+    c = WasmCodegen.compile(entries; config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
+    @test filter(x -> x[1] == "jsp_test", import_list(c)) ==
+          [("jsp_test", "cross", ValType[I64, I64, I64], ValType[]),
+           ("jsp_test", "fill", ValType[I64, I64, I64], ValType[]),
+           ("jsp_test", "find", ValType[I64, I64, F64], ValType[I64]),
+           ("jsp_test", "half", ValType[F32], ValType[F32]),
+           ("jsp_test", "mixed", ValType[I32, I64, I64, I64, I64, I64], ValType[I64]),
+           ("jsp_test", "send", ValType[I64, I64], ValType[]),
+           ("jsp_test", "text", ValType[I64, I64], ValType[I32]),
+           ("jsp_test", "typed", ValType[I64, I64, I64, I64, I64], ValType[F64]),
+           ("jsp_test", "vsum", ValType[I32, I64], ValType[F64])]
+    # (the module's own memory, 64-bit, exported)
+    mem = c.cgm.mod.memory
+    @test mem.index64 && mem.imported === nothing && ("memory", mem) in c.cgm.mod.exports
     sizes = [0, 1, 7, 1024, 65536, 65537, 200_000]
-    calls = vcat([("jsb_vector", Any[n]) for n in sizes], [("jsb_string", Any[n]) for n in (0, 1, 3, 30_000)],
-                 [("jsb_offset", Any[n]) for n in (0, 5, 70_000)], [("jsb_mixed", Any[n]) for n in (0, 9)])
-    r, log = run_js_bytes(c, JSB_LIB, calls)
+    calls = vcat([("jsp_send", Any[n]) for n in sizes], [("jsp_text", Any[n]) for n in (0, 1, 3, 30_000)],
+                 [("jsp_offset", Any[n]) for n in (0, 5, 70_000)], [("jsp_mixed", Any[n]) for n in (0, 9)])
+    r, log = run_js_calls(c, JSP_LIB, calls)
     @test r == vcat(string.(sizes), [string(length(repeat("αβc", n))) for n in (0, 1, 3, 30_000)],
                     ["0", "5", "70000"], ["4", "22"])
     @test length(log) == length(calls)
     for ((fn, (n,)), line) in zip(calls, log)
-        name, ints, b = jsb_log(line)
-        if fn == "jsb_vector" || fn == "jsb_offset"
-            # exactly the bytes, from the start of the memory
-            @test name == "send" && ints == [0, n] && b == [jsb_pattern(n + (fn == "jsb_offset" ? 3 : 0))[end-n+1:end]]
-        elseif fn == "jsb_string"
+        name, ints, b = jsp_log(line)
+        if fn == "jsp_send"
+            # exactly the bytes, of a copy aligned to 16
+            @test name == "send" && ints == [0, n] && b == [jsp_pattern(n)]
+        elseif fn == "jsp_offset"
+            @test name == "send" && ints[2] == n && b == [jsp_pattern(n + 3)[4:end]]
+        elseif fn == "jsp_text"
             s = repeat("αβc", n)
-            @test name == "text" && ints == [0, sizeof(s)] && b == s
+            @test name == "text" && ints == [sizeof(s)] && b == s
         else
-            # each argument's bytes after the previous one's, from a multiple of 8
-            o2 = (n + 7) & ~7
-            @test name == "mixed" && ints == [-7, n, 0, n, o2, 1, o2 + 8, 3] &&
-                  b == [jsb_pattern(n), Vector{UInt8}("x"), UInt8[0x01, 0x02, 0xff]]
+            @test name == "mixed" && ints == [-7, n, n] && b == [jsp_pattern(n), Vector{UInt8}("x"), UInt8[0x01, 0x02, 0xff]]
         end
     end
+    # arrays of other elements, out-parameters, a pointer returned, structs by value and by
+    # sret, variadic arguments, floats
+    n = 1000
+    r, _ = run_js_calls(c, JSP_LIB, [("jsp_typed", Any[n]), ("jsp_fill", Any[n]), ("jsp_find", Any[8]),
+                                     ("jsp_cross", Any[2.5]), ("jsp_vsum", Any[Int32(-3), 0.25]), ("jsp_float", Any[3.0f0])])
+    @test parse(Float64, r[1]) == sum(Float64(i / 4) + i * 1.5 + (i * 10 - 7) + i^3 for i in 1:n)
+    @test r[2:end] == [string(n), "1016", "0,0,2.5", "-2.75", "1.5"]
+    # the space of the calls released: the memory as large after many calls as after one
+    log, _ = run_host(c, JSP_LIB, """
+        e.jsp_send(200000n); const m = e.memory.buffer.byteLength;
+        for (let i = 0; i < 50; i++) { e.jsp_send(200000n); e.jsp_typed(1000n); e.jsp_cross(1.0); }
+        log.push(String(e.memory.buffer.byteLength === m));""")
+    @test log[end] == "true"
 
-    # for WASI: after the runtime's part of the memory (the same layout from there)
-    c = WasmCodegen.compile([(jsb_vector, (Int,)), (jsb_string, (Int,)), (jsb_mixed, (Int,))];
-                            config = WasmCodegen.Config(host = :wasi, import_libraries = ["jsb_test"]))
-    r, log = run_js_bytes(c, JSB_LIB, [("jsb_vector", Any[300]), ("jsb_string", Any[2]),
-                                       ("jsb_mixed", Any[0]), ("jsb_mixed", Any[9])])
-    base = Int(WasmCodegen.Runtime.Staging.SIZE)
-    @test r == ["300", "6", "4", "22"]
-    @test jsb_log(log[1]) == ("send", [base, 300], [jsb_pattern(300)])
-    @test jsb_log(log[2]) == ("text", [base, 10], "αβcαβc")
-    for (n, line) in zip((0, 9), log[3:4])
-        o2 = base + ((n + 7) & ~7)
-        @test jsb_log(line) == ("mixed", [-7, n, base, n, o2, 1, o2 + 8, 3],
-                                [jsb_pattern(n), Vector{UInt8}("x"), UInt8[0x01, 0x02, 0xff]])
-    end
+    # nested calls (the host's function calling exports), and a Julia exception leaving one
+    c = WasmCodegen.compile([(jsp_outer, (Int,)), (jsp_inner, (Float64,)), (jsp_inner_throw, (Float64,)), (jsp_boom, ())];
+                            config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
+    @test c.cgm.exceptions !== :none
+    r, log = run_js_calls(c, JSP_NESTED, [("jsp_outer", Any[5]), ("jsp_outer", Any[3])])
+    @test r == ["6", "6"]
+    @test log == ["caught", "inner 100 1,2,3,4", "caught", "inner 100 1,2,3,4"]
+    # after a trap (nothing catches): later calls are right; a call returning to a frame it did not open, an error
+    c = WasmCodegen.compile([(jsp_trap_inner, (Int,)), (jsp_trap_outer, (Int,)), (jsp_after, (Float64,))];
+                            config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
+    @test c.cgm.exceptions === :none
+    log, out = run_host(c, JSP_NESTED, """
+        for (const f of [() => e.jsp_trap_inner(1n), () => e.jsp_after(1.5), () => e.jsp_trap_inner(1n),
+                         () => e.jsp_after(-0.25), () => e.jsp_trap_outer(3n), () => e.jsp_after(3.0)])
+          log.push(call(f));""")
+    @test startswith(log[1], "trap: ") && log[2] == "12" && startswith(log[3], "trap: ") && log[4] == "-2"
+    # (the nested call's trap, logged by the host, then the outer call's error)
+    @test startswith(log[5], "trap: ") && startswith(log[6], "trap: ") && log[7] == "24"
+    @test occursin(WasmCodegen.Runtime.CLink.NOT_ADDRESSABLE, out) && occursin(WasmCodegen.Runtime.CLink.FRAME_ORDER, out)
 
     # a library named as an Object's property, and a string that starts with U+FEFF (not a
     # byte order mark: the string's)
-    c = WasmCodegen.compile(jsb_bom, (Int,); config = WasmCodegen.Config(import_libraries = ["constructor"]))
-    lib = "(host) => ({ constructor: { text: (p, n) => { const s = host.string(p, n); log.push(`text \${p} \${n} ` + s); return s.length; } } })"
-    r, log = run_js_bytes(c, lib, [("jsb_bom", Any[7])])
-    @test r == ["4"] && jsb_log(log[1]) == ("text", [0, 6], "\ufeffab7")
+    c = WasmCodegen.compile(jsp_bom, (Int,); config = WasmCodegen.Config(import_libraries = ["constructor"]))
+    lib = "(host) => ({ constructor: { text: (p, k) => { const s = host.string(p, k); log.push(`text \${k} ` + s); return s.length; } } })"
+    r, log = run_js_calls(c, lib, [("jsp_bom", Any[7])])
+    @test r == ["4"] && jsp_log(log[1]) == ("text", [6], "﻿ab7")
     # entry points named as WASI's exports, which a host takes for them with the memory: refused
     for name in ("memory", "_initialize")
-        @test_throws ArgumentError WasmCodegen.compile([Entry(jsb_vector, (Int,); name)];
-                                                       config = WasmCodegen.Config(import_libraries = ["jsb_test"]))
+        @test_throws ArgumentError WasmCodegen.compile([Entry(jsp_send, (Int,); name)];
+                                                       config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
     end
     @test WasmCodegen.compile([Entry(identity, (Int,); name = "_initialize")]).bytes isa Vector{UInt8}
-    # (each argument from the next offset, as an i64: past 4 GiB a trap, not an offset that wraps)
-    @test any(i -> i.op === :i64_gt_u, (i for f in c.cgm.mod.funcs for i in f.body))
-
-    # other arrays, and pointers, are not bytes for the host
-    for (f, at) in ((jsb_ints, (Vector{Int},)), (jsb_ptr, (Vector{UInt8},)))
-        @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(f, at;
-                                                                           config = WasmCodegen.Config(import_libraries = ["jsb_test"]))
+    # (the module's memory limited to 2 pages, in its bytes: a copy of 200 kB cannot be made; the
+    # call's space released after)
+    c = WasmCodegen.compile(jsp_oom, (Int,); config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
+    c.cgm.mod.memory.max = 2
+    log, out = run_host((; bytes = to_bytes(c.cgm.mod)), JSP_LIB, """
+        for (const n of [100000n, 200000n, 1000n]) log.push('r ' + call(() => e.jsp_oom(n)));""")
+    @test filter(l -> startswith(l, "r "), log) == ["r 0", "r 1", "r 0"]
+    @test occursin("the memory of C calls has no room for", out)
+    # for WASI (whose memory is 32-bit): scalars only
+    for (f, at) in ((jsp_send, (Int,)), (jsp_cross, (Float64,)), (jsp_vsum, (Int32, Float64)), (jsp_find, (Int,)))
+        msg = jsp_unsupported(f, at; config = WasmCodegen.Config(host = :wasi, import_libraries = ["jsp_test"]))
+        @test msg isa String && occursin("in a module for WASI (host = :wasi)", msg)
     end
 end
 
@@ -223,9 +387,15 @@ end
     # (with trim = :unsafe, a trap where it is, reported in the diagnostics)
     c = WasmCodegen.compile(implib_add, (Int32, Int64); config = wasi(trim = :unsafe, on_unsupported = :trap))
     @test isempty(import_list(c)) && length(c.cgm.diagnostics) == 1
-    # types other than 32- and 64-bit integers
-    @test_throws WasmCodegen.UnsupportedConstructs WasmCodegen.compile(implib_float, (Float64,);
-                                                                       config = wasi(import_libraries = ["implib_test"]))
+    # floats, as the C ABI passes them; types it cannot pass
+    fl = WasmCodegen.compile(implib_float, (Float64,); config = wasi(import_libraries = ["implib_test"]))
+    @test import_list(fl) == [("implib_test", "half", ValType[F64], ValType[F64])]
+    @test run_import_libraries(fl, "implib_float", "{ implib_test: { half: (x) => x / 2 } }", 3.0) == ("1.5", String[])
+    for (f, at, what) in ((implib_i128, (Int128,), "the type Int128, which no scalar of the C ABI"),
+                          (implib_any, (Int32,), "the type Any by value"))
+        msg = jsp_unsupported(f, at; config = wasi(import_libraries = ["implib_test"]))
+        @test msg isa String && occursin(what, msg)
+    end
 
     # the names of WasmCodegen's own imports cannot be declared
     for name in ("wasi_snapshot_preview1", "julia", "julia_io", "julia_anything", "")
@@ -236,7 +406,7 @@ end
     @test import_list(js) == [("implib_test", "add", ValType[I32, I64], ValType[I64])]
     @test js.cgm.mod.memory === nothing
     lib = "{ implib_test: { add: (x, y) => { log.push(`add \${x} \${y}`); return BigInt(x) + y; } } }"
-    @test run_js_bytes(js, lib, [("implib_add", Any[Int32(40), Int64(2)])]) == (["42"], ["add 40 2"])
+    @test run_js_calls(js, lib, [("implib_add", Any[Int32(40), Int64(2)])]) == (["42"], ["add 40 2"])
     # (an empty list changes nothing for either host)
     for host in (:js, :wasi)
         c = WasmCodegen.compile(implib_note, (UInt32,); config = WasmCodegen.Config(; host, trim = :unsafe, on_unsupported = :trap))

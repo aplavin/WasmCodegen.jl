@@ -60,28 +60,24 @@ function check_import_libraries(config)
     end
 end
 
-"The libraries whose functions are the host's: a `ccall` of one is a call of a Wasm import."
+"The libraries of WasmCodegen's own host imports: a `ccall` of one is a call of a Wasm import."
 const IMPORT_LIBRARIES = ("wasi_snapshot_preview1", "julia_io", "julia_task")
 
-# the types of the arguments and results of host imports
+# the types of the arguments and results of WasmCodegen's own host imports
 const IMPORT_SCALARS = (Int32, UInt32, Int64, UInt64)
-# and of the arguments of the imports a program declares: bytes, passed in the linear memory
-const IMPORT_BYTES = (Vector{UInt8}, String, Memory{UInt8})
 
 """
     emit_import_ccall!(fc, lib, name, ex, args, typ) -> CGVal
 
 `ccall((name, lib), RT, (ArgT...), args...)` of a host library, WasmCodegen's own
 (`IMPORT_LIBRARIES`) or one the program declared (`Config(import_libraries)`): a call of the
-Wasm import `lib.name`. The types must be 32- and 64-bit integers (or `Cvoid` for no result).
-WASI's functions are imported only by modules for WASI (`Config(host = :wasi)`), which have the
-linear memory their pointers address.
-
-An import the program declared may also take bytes, a `Vector{UInt8}`, `String` or
-`Memory{UInt8}`: they are copied to the linear memory (`stage_import_bytes!`), and the
-argument is two `i32`s, their offset and their length.
+Wasm import `lib.name`. A declared one's is a call by the C ABI (`emit_c_call!`). WasmCodegen's
+own take 32- and 64-bit integers (and return one, or `Cvoid`); WASI's functions are imported only
+by modules for WASI (`Config(host = :wasi)`), which have the linear memory their pointers
+address.
 """
-function emit_import_ccall!(fc::FnCtx, lib::String, name::Symbol, ex::Expr, args::Vector{Any})
+function emit_import_ccall!(fc::FnCtx, lib::String, name::Symbol, ex::Expr, args::Vector{Any}, @nospecialize(typ))
+    lib in IMPORT_LIBRARIES || return emit_c_call!(fc, lib, name, lib, ex, args, typ)
     # (an extension of the host: only for a module that asks for it)
     lib == "julia_io" && !(fc.cgm.config.host === :wasi && :julia_io in fc.cgm.config.host_extensions) &&
         unsupported("the host's events (`sleep`: the `julia_io` import ", name,
@@ -93,94 +89,18 @@ function emit_import_ccall!(fc::FnCtx, lib::String, name::Symbol, ex::Expr, args
                     "the like need `Config(host = :wasi)`)")
     RT = ex.args[2]
     ATs = ex.args[3]::Core.SimpleVector
-    bad = filter(T -> !(T in IMPORT_SCALARS), collect(Any, ATs))
-    if !(lib in IMPORT_LIBRARIES)
-        # (a library the program declared: its own interface, whose misuse is the program's)
-        ex.args[4] == 0 || unsupported("a variadic ccall of the host import ", lib, ".", name)
-        filter!(T -> !(T in IMPORT_BYTES), bad)
-        (RT === Cvoid || RT in IMPORT_SCALARS) && isempty(bad) ||
-            unsupported("the host import ", lib, ".", name, " with a type other than Int32, UInt32, Int64, ",
-                        "UInt64 (or Cvoid as its result) or, as an argument, Vector{UInt8}, String, ",
-                        "Memory{UInt8}: ", RT, " (", join(ATs, ", "), ")")
-    end
-    (RT === Cvoid || RT in IMPORT_SCALARS) && isempty(bad) ||
+    (RT === Cvoid || RT in IMPORT_SCALARS) && all(T -> T in IMPORT_SCALARS, ATs) ||
         error("WasmCodegen: the host import $lib.$name has a type other than Int32, UInt32, Int64, " *
               "UInt64 (or Cvoid as its result): $RT ($(join(ATs, ", ")))")
-    # (the bytes are copied to the module's own memory, at offsets of its own: a module linked
-    # with a C module has the C module's memory only, which is not the module's to write)
-    fc.cgm.config.c_linkage === nothing || !any(T -> T in IMPORT_BYTES, ATs) ||
-        unsupported("bytes as an argument of the host import ", lib, ".", name, " in a module linked ",
-                    "with a C module (Config(c_linkage)): the linear memory is the C module's; pass the ",
-                    "address of bytes in it (Libc.malloc) instead")
     # (its pointers are offsets of the runtime's part of the memory: `Runtime.Staging`)
-    lib in IMPORT_LIBRARIES && staging_memory!(fc.cgm)
+    staging_memory!(fc.cgm)
     vals = CGVal[convert_repr(fc, a::CGVal, T) for (a, T) in zip(args, ATs)]
-    bytes = stage_import_bytes!(fc, vals)
     wt(T) = sizeof(T) == 8 ? I64 : I32
-    params = ValType[]
-    for T in ATs
-        T in IMPORT_BYTES ? append!(params, (I32, I32)) : push!(params, wt(T))
-    end
+    params = ValType[wt(T) for T in ATs]
     results = RT === Cvoid ? ValType[] : ValType[wt(RT)]
-    for (k, v) in enumerate(vals)
-        if haskey(bytes, k)
-            off, len = bytes[k]
-            emit!(fc.b, :local_get, off); emit!(fc.b, :local_get, len)
-        else
-            push_val!(fc, v)
-        end
-    end
+    foreach(v -> push_val!(fc, v), vals)
     call!(fc.b, add_import!(fc.cgm.mod, lib, String(name), params, results))
     return RT === Cvoid ? ghost(Nothing, nothing) : pop_val!(fc, RT)
-end
-
-"""
-    stage_import_bytes!(fc, vals) -> Dict(k => (offset, length))
-
-The bytes arguments of a call of an import (`IMPORT_BYTES`), copied to the linear memory one
-after the other (each from a multiple of 8), from `import_bytes_base`: for the `k`th
-argument, the locals holding the offset and the length of its bytes. They stay there until
-the next call of an import with bytes, which may be one the host's function makes.
-"""
-function stage_import_bytes!(fc::FnCtx, vals::Vector{CGVal})
-    bytes = Dict{Int,Tuple{Int,Int}}()
-    any(v -> v.typ in IMPORT_BYTES, vals) || return bytes
-    cgm = fc.cgm
-    # (the next offset as an i64: past 4 GiB, a trap, not an offset that wrapped around)
-    next = new_local!(fc, I64)
-    emit!(fc.b, :i64_const, Int64(import_bytes_base(cgm))); emit!(fc.b, :local_set, next)
-    for (k, v) in enumerate(vals)
-        v.typ in IMPORT_BYTES || continue
-        off, len = new_local!(fc, I32), new_local!(fc, I32)
-        # jl_import_bytes(array, start, length, offset)
-        if v.typ === Vector{UInt8}
-            # (its memory reference: the array and the index of its first byte)
-            r = get_field(fc, v, 1)
-            n = get_field(fc, get_field(fc, v, 2), 1)
-            push_leaf!(fc, r.leaves[2]); push_leaf!(fc, r.leaves[3])
-            push_val!(fc, n); emit!(fc.b, :i32_wrap_i64)
-        else
-            arr = new_local!(fc, RefType(array_type!(cgm.types, I8), true))
-            if v.typ === String
-                push_val!(fc, v); emit!(fc.b, :struct_get, layout(fc, String).wtype, DATA_FIELD)
-            else
-                push_memory_array!(fc, v)
-            end
-            emit!(fc.b, :local_tee, arr); emit!(fc.b, :i32_const, 0)
-            emit!(fc.b, :local_get, arr); emit!(fc.b, :array_len)
-        end
-        emit!(fc.b, :local_tee, len)
-        emit!(fc.b, :local_get, next); emit!(fc.b, :i64_const, Int64(typemax(UInt32))); emit!(fc.b, :i64_gt_u)
-        if!(fc.b); unreachable!(fc.b); end!(fc.b)
-        emit!(fc.b, :local_get, next); emit!(fc.b, :i32_wrap_i64); emit!(fc.b, :local_tee, off)
-        call!(fc.b, import_bytes_func!(cgm))
-        emit!(fc.b, :local_get, off); emit!(fc.b, :i64_extend_i32_u)
-        emit!(fc.b, :local_get, len); emit!(fc.b, :i64_extend_i32_u); emit!(fc.b, :i64_add)
-        emit!(fc.b, :i64_const, 7); emit!(fc.b, :i64_add); emit!(fc.b, :i64_const, -8); emit!(fc.b, :i64_and)
-        emit!(fc.b, :local_set, next)
-        bytes[k] = (off, len)
-    end
-    return bytes
 end
 
 "The Julia function `Config(foreign_functions)` gives for `ccall((name, lib), ...)`, or nothing."
@@ -246,11 +166,11 @@ function emit_foreigncall!(fc::FnCtx, ex::Expr, @nospecialize(typ))
                     "C module (Config(c_linkage)) a ccall's library must be a constant or a global variable ",
                     "(constant or not) holding a String, a Symbol or a Libdl.LazyLibrary")
     elseif is_c_library(fc.cgm, clib)
-        return emit_c_call!(fc, name::Symbol, clib, ex, args, typ)
+        return emit_c_call!(fc, fc.cgm.config.c_linkage.import_module, name::Symbol, clib, ex, args, typ)
     end
     lib == CLINK_LIBRARY && return emit_clink_primitive!(fc, name, args, typ)
     if lib !== nothing && name !== nothing && (lib in IMPORT_LIBRARIES || lib in fc.cgm.config.import_libraries)
-        return emit_import_ccall!(fc, lib, name, ex, args)
+        return emit_import_ccall!(fc, lib, name, ex, args, typ)
     end
     if name === nothing && is_llvmcall(ex.args[5])
         iname = llvm_intrinsic_name(ex.args[1])

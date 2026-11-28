@@ -1,8 +1,8 @@
-# Linking with a C module (`Config(c_linkage)`, `CLinkage`): a C library compiled to Wasm
-# separately, for wasm64 (emscripten's `-m64`), owns the only linear memory. The module
-# imports that memory and the C functions its `ccall`s name; a pointer without owner is an
-# address in that memory (`pointers.jl`: loads and stores through it are the memory's), and a
-# call passes its arguments as the C ABI of wasm64 does (clang's `WebAssemblyABIInfo`):
+# Calls by the C ABI of wasm64: a `ccall` of a library of the C module the module is linked
+# with (`Config(c_linkage)`, `CLinkage`: a C library compiled to Wasm separately, for wasm64,
+# emscripten's `-m64`) or of a library of the host's (`Config(import_libraries)`: functions of
+# JavaScript) is a call of a Wasm import (`import_module.name`, `lib.name`) passing its
+# arguments as the C ABI of wasm64 does (clang's `WebAssemblyABIInfo`):
 #
 # - integers of up to 32 bits and `Bool` are `i32`s (small ones extended as their type's
 #   signedness says: an enum's by its integer type), 64-bit integers `i64`s, `Float32` and
@@ -14,11 +14,15 @@
 #   alignment (as the declared types say: no default promotion, as Julia's `ccall`), as one more
 #   `i64` parameter.
 #
-# A pointer into a Julia object (with an owner) is passed as the address of a copy of its
-# owner, made for the call (`Runtime.CLink`), and copied back after it into a mutable owner.
-# The space a call needs (copies, structs by value, results, variadic arguments) is the C
-# stack's (`CLinkage(stack_save, stack_alloc, stack_restore)`), or the C heap's past
-# `stack_limit` bytes, released when the call returns or throws.
+# The addresses are of the memory of C calls (`c_memory!`, a 64-bit one exported as `memory`):
+# the C module's, which the module imports, or, for host imports without a C module, the
+# module's own. A pointer without owner is an address in it (`pointers.jl`: loads and stores
+# through it are the memory's). A pointer into a Julia object (with an owner) is passed as the
+# address of a copy of its owner, made for the call (`Runtime.CLink`), and copied back after it
+# into a mutable owner. The space a call needs (copies, structs by value, results, variadic
+# arguments) is the memory's stack's (`c_stack!`): the C stack (`CLinkage(stack_save,
+# stack_alloc, stack_restore)`), or the C heap's past `stack_limit` bytes; or the module's own
+# stack, all of it. It is released when the call returns or throws.
 
 "The library of the primitives `Runtime.CLink` calls (`emit_clink_primitive!`)."
 const CLINK_LIBRARY = Runtime.CLink.LIBRARY
@@ -84,6 +88,17 @@ end
 "Whether a module compiled with `cgm` is linked with a C module (`Config(c_linkage)`)."
 c_linked(cgm::CGModule) = cgm.config.c_linkage !== nothing
 c_linked(fc::FnCtx) = c_linked(fc.cgm)
+
+"""
+Whether the module has the memory of C calls (`c_memory!`), where a pointer without owner is an
+address: it is linked with a C module, or is for JavaScript (`host = :js`) with libraries of
+host imports (`Config(import_libraries)`). (A module for WASI has WASI's memory, a 32-bit one:
+its host imports take scalars.)
+"""
+has_c_memory(cgm::CGModule) = c_linked(cgm) || (cgm.config.host === :js && !isempty(cgm.config.import_libraries))
+
+"The bytes of the stack one call may use (`CLinkage(stack_limit)`): no limit on the module's own."
+c_stack_limit(cgm::CGModule) = c_linked(cgm) ? cgm.config.c_linkage.stack_limit : typemax(Int)
 
 ## the libraries of the C module
 
@@ -211,7 +226,7 @@ function c_abi(@nospecialize(T), result::Bool)
     result && (T === Cvoid || T === Nothing) && return CAbi(:none, Nothing)
     T isa DataType || unsupported("the type ", T, ", which is not a concrete type")
     result && is_ref_type(T) &&
-        unsupported("the result type ", T, " (a pointer C returns is declared Ptr{", c_pointee(T), "})")
+        unsupported("the result type ", T, " (a pointer the function returns is declared Ptr{", c_pointee(T), "})")
     if is_ptr_type(T) || (!result && is_ref_type(T))
         return CAbi(:pointer, c_pointee(T))
     end
@@ -233,22 +248,21 @@ end
 ## calls
 
 """
-    emit_c_call!(fc, name, lib, ex, args, typ) -> CGVal
+    emit_c_call!(fc, mod, name, lib, ex, args, typ) -> CGVal
 
 `ccall((name, lib), RT, (AT...), args...)` of a library of the C module (`lib` its identity,
-`c_library`): a call of its export
-`name`, imported (`import_module.name`) with the Wasm type the C ABI gives the declared
-signature (one import per name: calls declaring other signatures are an error). See the
-beginning of this file.
+`c_library`; `mod` its `import_module`) or of host imports (`lib`, `mod` its name): a call of
+the import `mod.name` with the Wasm type the C ABI gives the declared signature (one import per
+name: calls declaring other signatures are an error). See the beginning of this file.
 """
-function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, args::Vector{Any}, @nospecialize(typ))
+function emit_c_call!(fc::FnCtx, mod::String, name::Symbol, @nospecialize(lib), ex::Expr, args::Vector{Any},
+                      @nospecialize(typ))
     cgm = fc.cgm
-    cl = cgm.config.c_linkage::CLinkage
     RT = ex.args[2]
     ATs = collect(Any, ex.args[3]::Core.SimpleVector)
     nreq = ex.args[4]::Int
     vals = CGVal[a::CGVal for a in args]
-    what = ("the C function ", name, " (", lib, ")")
+    what = ("the function ", name, " (", lib, ")")
     # (the signature, all of it first: a type that cannot be passed is reported before any code)
     local rabi, aabis
     try
@@ -258,6 +272,12 @@ function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, arg
             (aabis[k].kind === :pointer || (aabis[k].kind === :scalar && isprimitivetype(ATs[k]))) ||
                 unsupported("the variadic argument of type ", ATs[k], " (variadic arguments are scalars or pointers)")
         end
+        # (the memory of C calls is a 64-bit one, which a module for WASI, whose memory is WASI's,
+        # does not have)
+        scalars = nreq == 0 && all(a -> a.kind === :none || (a.kind === :scalar && !is_ptr_type(a.type)), [rabi; aabis])
+        has_c_memory(cgm) || scalars ||
+            unsupported("a pointer, a struct by value of more than one scalar, or variadic arguments, in a module ",
+                        "for WASI (host = :wasi), whose memory is WASI's (32-bit; the C ABI's addresses are 64-bit)")
     catch err
         err isa Unsupported || rethrow()
         push!(err.parts, " of a ccall of "); append!(err.parts, what)
@@ -271,7 +291,7 @@ function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, arg
         o = a.kind === :pointer ? v.origin : nothing
         if o !== nothing && is_object_origin(o) && !all(isbitstype, fieldtypes(o.eltype))
             unsupported("a pointer to a ", o.eltype, ", whose fields are not all isbits (references, unions), ",
-                        "as the argument ", k, " of a ccall of ", what..., ": C cannot be given a copy of it")
+                        "as the argument ", k, " of a ccall of ", what..., ": the function cannot be given a copy of it")
         end
     end
     variadic = nreq > 0
@@ -292,11 +312,11 @@ function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, arg
         size += n
         align = max(align, al)
     end
-    # on the C stack, from its pointer (restored after the call) when it fits the stack's share,
+    # on the stack, from its pointer (restored after the call) when it fits the stack's share,
     # else in the call's frame (`Runtime.CLink.scratch`: on the C heap); the frame, which the
     # copies need, opened by the first pointer into a Julia object the call passes (`fr`: 0
     # until then), so that a call passing none costs nothing more
-    onstack = size > 0 && size + max(align - 16, 0) + 16 <= cl.stack_limit
+    onstack = size > 0 && size + max(align - 16, 0) + 16 <= c_stack_limit(cgm)
     fr = copies || (size > 0 && !onstack) ? new_local!(fc, I64) : nothing
     frame = CallFrame(fr)
     if fr !== nothing
@@ -309,9 +329,9 @@ function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, arg
     end
     if onstack
         sp, base = new_local!(fc, I64), new_local!(fc, I64)
-        call!(fc.b, c_stack_import!(cgm, :save)); emit!(fc.b, :local_set, sp)
+        call!(fc.b, c_stack!(fc, :save)); emit!(fc.b, :local_set, sp)
         emit!(fc.b, :i64_const, size + max(align - 16, 0))
-        call!(fc.b, c_stack_import!(cgm, :alloc))
+        call!(fc.b, c_stack!(fc, :alloc))
         if align > 16
             emit!(fc.b, :i64_const, align - 1); emit!(fc.b, :i64_add); emit!(fc.b, :i64_const, -align); emit!(fc.b, :i64_and)
         end
@@ -360,7 +380,7 @@ function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, arg
     results = rabi.kind === :scalar ? ValType[c_scalar_wtype(rabi.type)] :
               rabi.kind === :pointer ? ValType[I64] : ValType[]
     foreach(l -> push_leaf!(fc, l), pushes)
-    call!(fc.b, c_import!(cgm, name, params, results))
+    call!(fc.b, c_import!(cgm, mod, name, params, results))
     # (a pointer C returns into a copy is into its object: mapped while the copies are alive,
     # until `close_frame` writes them back and drops them)
     res = if rabi.kind === :scalar
@@ -393,7 +413,7 @@ function emit_c_call!(fc::FnCtx, name::Symbol, @nospecialize(lib), ex::Expr, arg
 end
 
 # the end of a call: its frame, if it was opened (the local `fr`), ended by `close` (the call
-# returned: `Runtime.CLink.close_frame`) or released (it threw), and the C stack pointer
+# returned: `Runtime.CLink.close_frame`) or released (it threw), and the stack pointer
 # restored to the local `sp` (of a call whose space is on the stack)
 function c_end_call!(fc::FnCtx, fr::Union{Nothing,Int}, sp::Union{Nothing,Int}, @nospecialize(close))
     if fr !== nothing
@@ -404,16 +424,22 @@ function c_end_call!(fc::FnCtx, fr::Union{Nothing,Int}, sp::Union{Nothing,Int}, 
     end
     if sp !== nothing
         emit!(fc.b, :local_get, sp)
-        call!(fc.b, c_stack_import!(fc.cgm, :restore))
+        call!(fc.b, c_stack!(fc, :restore))
     end
 end
 
-"The import of the C module's stack pointer's `:save`, `:alloc` or `:restore` (`CLinkage(stack_save, ...)`)."
-function c_stack_import!(cgm::CGModule, which::Symbol)
-    cl = cgm.config.c_linkage::CLinkage
-    which === :save && return c_import!(cgm, Symbol(cl.stack_save), ValType[], ValType[I64])
-    which === :alloc && return c_import!(cgm, Symbol(cl.stack_alloc), ValType[I64], ValType[I64])
-    return c_import!(cgm, Symbol(cl.stack_restore), ValType[I64], ValType[])
+"""
+The function of the stack of the memory of C calls `:save` (`() -> sp`), `:alloc` (`(n) ->
+address`, aligned to 16) or `:restore` (`(sp) -> ()`): the C module's exports (`CLinkage(stack_save,
+stack_alloc, stack_restore)`), imported, or the module's own stack's (`own_stack!`).
+"""
+function c_stack!(fc::FnCtx, which::Symbol)
+    cgm = fc.cgm
+    cl = cgm.config.c_linkage
+    cl === nothing && return own_stack!(fc)[which]
+    which === :save && return c_import!(cgm, cl.import_module, Symbol(cl.stack_save), ValType[], ValType[I64])
+    which === :alloc && return c_import!(cgm, cl.import_module, Symbol(cl.stack_alloc), ValType[I64], ValType[I64])
+    return c_import!(cgm, cl.import_module, Symbol(cl.stack_restore), ValType[I64], ValType[])
 end
 
 # the pointer `p` as a `Ptr{Cvoid}` (its leaves)
@@ -442,7 +468,7 @@ struct CallFrame
 end
 
 """
-The address standing for the pointer argument `p` in the C module's memory: its own without an
+The address standing for the pointer argument `p` in the memory of C calls: its own without an
 owner, else that of the copy of its owner made for the call (`Runtime.CLink.to_c`), in the
 frame `frame`. A leaf.
 """
@@ -549,7 +575,7 @@ function pop_c_scalar!(fc::FnCtx, @nospecialize(RT), @nospecialize(P))
         leaves = LeafVal[r]
     end
     l = layout(fc, RT)
-    (l.kind === Inline && length(l.leaves) == length(leaves)) || unsupported("a C result of type ", RT)
+    (l.kind === Inline && length(l.leaves) == length(leaves)) || unsupported("a result of type ", RT, " by the C ABI")
     return CGVal(RT, Inline, leaves)
 end
 
@@ -612,20 +638,19 @@ function c_varargs!(fc::FnCtx, buf::Int, vals::Vector{CGVal}, ATs::Vector{Any}, 
 end
 
 """
-    c_import!(cgm, name, params, results) -> Func
+    c_import!(cgm, mod, name, params, results) -> Func
 
-The import of the C module's function `name`, of the Wasm type `params -> results`: one per
-name, so all calls of it must declare signatures of one Wasm type (as natively one function
-has one type).
+The import `mod.name` of a C function, of the Wasm type `params -> results`: one per name, so
+all calls of it must declare signatures of one Wasm type (as natively one function has one
+type).
 """
-function c_import!(cgm::CGModule, name::Symbol, params::Vector{ValType}, results::Vector{ValType})
-    cl = cgm.config.c_linkage::CLinkage
-    sigs = get!(() -> Dict{Symbol,Any}(), cgm.helpers, :c_imports)
-    sig = get!(sigs, name, (params, results))
+function c_import!(cgm::CGModule, mod::String, name::Symbol, params::Vector{ValType}, results::Vector{ValType})
+    sigs = get!(() -> Dict{Tuple{String,Symbol},Any}(), cgm.helpers, :c_imports)
+    sig = get!(sigs, (mod, name), (params, results))
     sig == (params, results) ||
-        unsupported("calls of the C function ", name, " with two Wasm types: (", join(sig[1], ", "), ") -> (",
+        unsupported("calls of the function ", name, " with two Wasm types: (", join(sig[1], ", "), ") -> (",
                     join(sig[2], ", "), ") and (", join(params, ", "), ") -> (", join(results, ", "), ")")
-    return add_import!(cgm.mod, cl.import_module, String(name), params, results)
+    return add_import!(cgm.mod, mod, String(name), params, results)
 end
 
 ## Libc's allocator, and the primitives of `Runtime.CLink`
@@ -649,33 +674,37 @@ end
 """
     emit_clink_primitive!(fc, name, args, typ) -> CGVal
 
-A primitive of `Runtime.CLink` (a `ccall` of its library): `linked` and `stack_limit` (constants
-of the module), the C module's `stack_save`, `stack_alloc`, `stack_restore`, `malloc`, `free`,
-`calloc`, `realloc` (imports, named by `Config(c_linkage)`), `memmove` and `memset` of its memory
-(`memory.copy`, `memory.fill`), and the helpers `owner_nbytes` and `copy_elements`, generated
-with the module's types (`finish_clinkage!`). In a module without a C module, which never
-calls them (`linked()` is false), a trap.
+A primitive of `Runtime.CLink` (a `ccall` of its library): `has_memory` and `stack_limit`
+(constants of the module), the memory's `stack_save`, `stack_alloc`, `stack_restore`
+(`c_stack!`), the C module's `malloc`, `free`, `calloc`, `realloc` (imports, named by
+`Config(c_linkage)`), `memmove` and `memset` of the memory (`memory.copy`, `memory.fill`), and
+the helpers `owner_nbytes` and `copy_elements`, generated with the module's types
+(`finish_clinkage!`). In a module without the memory of C calls, which never calls them
+(`has_memory()` is false), a trap; and the C module's allocator's in a module without one,
+which never calls them either (its stack has no limit, `stack_limit()`).
 """
 function emit_clink_primitive!(fc::FnCtx, @nospecialize(name), args::Vector{Any}, @nospecialize(typ))
     cgm = fc.cgm
     cl = cgm.config.c_linkage
-    name === :linked && return const_value(fc, cl !== nothing)
-    name === :stack_limit && return const_value(fc, cl === nothing ? 0 : cl.stack_limit)
-    if cl === nothing
+    name === :has_memory && return const_value(fc, has_c_memory(cgm))
+    name === :stack_limit && return const_value(fc, c_stack_limit(cgm))
+    if !has_c_memory(cgm) || (cl === nothing && name in (:malloc, :free, :calloc, :realloc))
         unreachable!(fc.b)
         return bottom()
     end
     vals = CGVal[a::CGVal for a in args]
-    imports = (stack_save=(cl.stack_save, ValType[], ValType[I64]),
-               stack_alloc=(cl.stack_alloc, ValType[I64], ValType[I64]),
-               stack_restore=(cl.stack_restore, ValType[I64], ValType[]),
-               malloc=(cl.malloc, ValType[I64], ValType[I64]), free=(cl.free, ValType[I64], ValType[]),
-               calloc=(cl.calloc, ValType[I64, I64], ValType[I64]),
-               realloc=(cl.realloc, ValType[I64, I64], ValType[I64]))
-    if name in keys(imports)
-        n, params, results = imports[name]
+    if name in (:stack_save, :stack_alloc, :stack_restore)
         foreach(v -> push_val!(fc, v), vals)
-        call!(fc.b, c_import!(cgm, Symbol(n), params, results))
+        call!(fc.b, c_stack!(fc, name === :stack_save ? :save : name === :stack_alloc ? :alloc : :restore))
+        return name === :stack_restore ? ghost(Nothing, nothing) : pop_val!(fc, typ)
+    end
+    if name in (:malloc, :free, :calloc, :realloc)
+        n, params, results = name === :malloc ? (cl.malloc, ValType[I64], ValType[I64]) :
+                             name === :free ? (cl.free, ValType[I64], ValType[]) :
+                             name === :calloc ? (cl.calloc, ValType[I64, I64], ValType[I64]) :
+                             (cl.realloc, ValType[I64, I64], ValType[I64])
+        foreach(v -> push_val!(fc, v), vals)
+        call!(fc.b, c_import!(cgm, cl.import_module, Symbol(n), params, results))
         return isempty(results) ? ghost(Nothing, nothing) : pop_val!(fc, typ)
     elseif name === :memmove || name === :memset
         c_memory!(cgm)
@@ -686,7 +715,7 @@ function emit_clink_primitive!(fc::FnCtx, @nospecialize(name), args::Vector{Any}
         # (in a copy of the call's frame: `Runtime.CLink.elements_to_c`, `elements_from_c`)
         v = vals[2]
         E = v.typ
-        isbitstype(E) || unsupported("a value of type ", E, " in the C module's memory")
+        isbitstype(E) || unsupported("a value of type ", E, " in the memory of C calls")
         c = new_local!(fc, I64)
         push_val!(fc, vals[1]); emit!(fc.b, :local_set, c)
         name === :load_value && return c_load!(fc, c_pointer(fc, c, E), const_value(fc, 1), E; frame=CallFrame(nothing), old=v)
@@ -697,7 +726,7 @@ function emit_clink_primitive!(fc::FnCtx, @nospecialize(name), args::Vector{Any}
         o = vals[2]
         T = o.typ
         (T isa DataType && ismutabletype(T) && all(isbitstype, fieldtypes(T))) ||
-            unsupported("the fields of a ", T, " in the C module's memory")
+            unsupported("the fields of a ", T, " in the memory of C calls")
         c = new_local!(fc, I64)
         push_val!(fc, vals[1]); emit!(fc.b, :local_set, c)
         for i in 1:fieldcount(T)
@@ -740,7 +769,7 @@ object: `jl_c_owner_nbytes(o)`, the number of bytes of `o` as natively laid out
 (`Runtime.CLink.owner_nbytes`: of a string or symbol, of a memory whose bytes the pointer
 helpers address, of a mutable object whose fields are all isbits), else -1; `jl_c_copy_elements(o, off, c, n, back)`, for a memory whose elements are
 stored as natively laid out (and a string or symbol), the `n` bytes of its array from its byte
-`off` copied to the C module's memory at `c` (or back), one element at a time (of whole elements
+`off` copied to the memory of C calls at `c` (or back), one element at a time (of whole elements
 only: else 0).
 """
 function finish_clinkage!(cgm::CGModule)

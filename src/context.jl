@@ -77,16 +77,16 @@ The configuration of the code generator:
   JavaScript Promise Integration);
 - `import_libraries`: libraries whose functions the host provides, declared by the program:
   a `ccall((:name, "lib"), RT, (ArgT...), args...)` of one is a call of the Wasm import
-  `lib.name`, with 32- and 64-bit integer arguments and result (or `Cvoid` for none). An
-  argument may also be bytes, a `Vector{UInt8}`, `String` or `Memory{UInt8}`: they are copied
-  to the linear memory (exported as `memory`), and the import gets two `i32`s, their offset
-  and length (`host.bytes(offset, length)` of `js/julia.mjs`), valid until it returns: a copy,
-  in one direction (natively a `ccall` passes the array itself, whose bytes a C function may
-  write; what the import writes there, the program does not see). The code generator neither
-  specifies nor provides these functions: they are the program's interface with a host of its
-  own. The names WasmCodegen uses for its own imports (`wasi_snapshot_preview1`, `julia` and
-  `julia_*`) cannot be declared, and with them, as for WASI, entry points cannot be named
-  `memory` or `_initialize`;
+  `lib.name`, by the C ABI of wasm64, as a call into a C module (`clinkage.jl`): scalars,
+  structs by value, varargs, and pointers as 64-bit addresses in the memory of C calls, which
+  is exported as `memory` (the C module's, or without one the module's own, a 64-bit one): a
+  pointer into a Julia object (an array, a string, a `Ref`) is the address of a copy of it made
+  for the call, written back into the object after the call (`host.bytes(position, length)` of
+  `js/julia.mjs` gives the bytes there). For `host = :wasi` (whose memory is WASI's, 32-bit),
+  scalars only. The code generator neither specifies nor provides these functions: they are the
+  program's interface with a host of its own. The names WasmCodegen uses for its own imports
+  (`wasi_snapshot_preview1`, `julia` and `julia_*`) cannot be declared, and with them, as for
+  WASI, entry points cannot be named `memory` or `_initialize`;
 - `foreign_functions`: C functions the program implements in Julia, as `(name, library) => f`:
   a `ccall((name, library), ...)` naming that library (a constant string) is a call of `f` (the
   value given, in the image; also for a library of `import_libraries`) with the call's
@@ -114,8 +114,10 @@ The configuration of the code generator:
   to restore what it changed;
 - `c_linkage`: a [`CLinkage`](@ref), to link the module with a C module compiled to Wasm (one
   that owns a 64-bit linear memory, as emscripten's `-m64` builds): the module imports that
-  memory and the C functions its `ccall`s of the configured libraries name; a pointer without
-  owner is an address in that memory (`clinkage.jl`). `nothing` (the default): no C module.
+  memory (exported as `memory`, as is the module's own memory of C calls, so that entry points
+  cannot be named `memory` or `_initialize`) and the C functions its `ccall`s of the configured
+  libraries name; a pointer without owner is an address in that memory (`clinkage.jl`).
+  `nothing` (the default): no C module.
 """
 Base.@kwdef struct Config
     on_unsupported::Symbol = :error

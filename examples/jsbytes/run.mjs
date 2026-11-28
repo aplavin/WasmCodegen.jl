@@ -9,8 +9,8 @@ const { instance } = await instantiate(fs.readFileSync(process.argv[2] ?? dir + 
   imports: (host) => ({
     page: {
       // (a copy: the view is of the module's memory, which holds the message only until this returns)
-      message: (offset, length) => { received = host.bytes(offset, length).slice(); },
-      log: (offset, length) => console.log('from Julia:', host.string(offset, length)),
+      message: (position, length) => { received = host.bytes(position, length).slice(); },
+      log: (position, length) => console.log('from Julia:', host.string(position, length)),
     },
   }),
 });

@@ -267,8 +267,8 @@ function ptr_load!(fc::FnCtx, p::CGVal, i::CGVal, @nospecialize(T))
         return outlined_memoryrefget!(fc, element_ref!(fc, o, i, T), const_value(fc, false), T)
     end
     isbitstype(T) || unsupported("a load of a ", T, " through a pointer")
-    if o === nothing && c_linked(fc) && layout(fc, T).kind !== Ghost
-        # an address in the C module's memory when it has no owner (known now, or tested)
+    if o === nothing && has_c_memory(fc.cgm) && layout(fc, T).kind !== Ghost
+        # an address in the memory of C calls when it has no owner (known now, or tested)
         ownerless(p) && return c_load!(fc, p, i, T)
         if ptr_owner(p) isa Int
             r = new_val!(fc, T)
@@ -341,7 +341,7 @@ function ptr_store!(fc::FnCtx, p::CGVal, v::CGVal, i::CGVal)
         return p
     end
     isbitstype(T) || unsupported("a store of a ", T, " through a pointer")
-    if o === nothing && c_linked(fc) && layout(fc, T).kind !== Ghost
+    if o === nothing && has_c_memory(fc.cgm) && layout(fc, T).kind !== Ghost
         ownerless(p) && (c_store!(fc, p, v, i); return p)
         if ptr_owner(p) isa Int
             push_leaf!(fc, ptr_owner(p)); emit!(fc.b, :ref_is_null)
@@ -764,16 +764,16 @@ function leaf_to_bits!(fc::FnCtx, leaf::LeafVal, @nospecialize(P))
     return r
 end
 
-## the memory of a C module (`Config(c_linkage)`, `clinkage.jl`)
+## the memory of C calls (`Config(c_linkage)`, `Config(import_libraries)`: `clinkage.jl`)
 
 """
 Whether the pointer `p` is known to have no owner where it is compiled (made from an integer,
-the result of a C function, loaded from the C module's memory, or moved from one of these):
-with a C module, an address in its memory.
+the result of a C function, loaded from the memory of C calls, or moved from one of these):
+with the memory of C calls, an address in it.
 """
 ownerless(p::CGVal) = (o = ptr_owner(p); o isa Inst && o.op === :ref_null)
 
-"The load (or `store`) of the C module's memory of a primitive leaf of Wasm type `t` and `n` bytes."
+"The load (or `store`) of the memory of C calls of a primitive leaf of Wasm type `t` and `n` bytes."
 function c_access_op(t::ValType, n::Int, store::Bool)
     t === F32 && return store ? :f32_store : :f32_load
     t === F64 && return store ? :f64_store : :f64_load
@@ -788,7 +788,7 @@ end
     c_load!(fc, p, i, T; frame, old) -> CGVal
 
 `unsafe_load(p, i)` of a pointer without owner: the value of the isbits type `T` at its address
-in the C module's memory, each primitive leaf one load, little-endian as Julia lays it out; a
+in the memory of C calls, each primitive leaf one load, little-endian as Julia lays it out; a
 pointer in it has no owner. In a call's frame (`frame`, a `CallFrame`: the value C left in a
 copy), a pointer in it is the one its address stands for (`Runtime.CLink.from_c`), or, where it
 is the value `old` was before the call and C left it as it was, `old`'s
@@ -826,9 +826,9 @@ end
 """
     c_store!(fc, p, v, i; owned) -> CGVal
 
-`unsafe_store!(p, v, i)` of a pointer without owner: the bytes of `v` at its address in the C
-module's memory. A pointer into a Julia object in `v` cannot be meaningful there (the C module
-cannot address the object): `owned` (a runtime function) is thrown, before any byte is stored;
+`unsafe_store!(p, v, i)` of a pointer without owner: the bytes of `v` at its address in the
+memory of C calls. A pointer into a Julia object in `v` cannot be meaningful there (C cannot
+address the object): `owned` (a runtime function) is thrown, before any byte is stored;
 or, where `owned` is a call's frame (`CallFrame`: `v` is passed to C), the pointer is stored as
 the address of the copy of its object made for the call (`c_pointer_address!`).
 """

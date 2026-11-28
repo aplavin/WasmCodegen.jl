@@ -1,18 +1,19 @@
 """
     CLink
 
-The run-time side of calls into the C module a module is linked with (`Config(c_linkage)`,
-`clinkage.jl`). The C module owns the only linear memory; a Julia object is not in it, so a
-pointer into one (a pointer with an owner) is passed to C as the address of a copy of its
-owner, made for the call in the space the call allocates (`scratch`: the C stack, or the C
-heap past `stack_limit()` bytes), and copied back into the owner after the call when the owner
-is mutable (`to_c`, `close_frame`). Every pointer of a call into the same owner shares one copy,
-as natively they point into the same object, and an address C gives back into a copy is a
-pointer into its object again (`from_c`).
+The run-time side of calls by the C ABI (`clinkage.jl`): into the C module a module is linked
+with (`Config(c_linkage)`), or of the host's functions (`Config(import_libraries)`). Their
+pointers are addresses in the memory of C calls, the C module's or the module's own; a Julia
+object is not in it, so a pointer into one (a pointer with an owner) is passed as the address
+of a copy of its owner, made for the call in the space the call allocates (`scratch`: the
+stack, or the C heap past `stack_limit()` bytes), and copied back into the owner after the call
+when the owner is mutable (`to_c`, `close_frame`). Every pointer of a call into the same owner
+shares one copy, as natively they point into the same object, and an address C gives back into
+a copy is a pointer into its object again (`from_c`).
 
-The primitives (`ccall`s of the library `LIBRARY`) are compiled by the code generator: to the C
-module's imports (its stack and allocator), to the memory's instructions, and to helpers over
-the module's types; natively they are never called.
+The primitives (`ccall`s of the library `LIBRARY`) are compiled by the code generator: to the
+stack's functions and the C module's allocator, to the memory's instructions, and to helpers
+over the module's types; natively they are never called.
 """
 module CLink
 
@@ -24,23 +25,26 @@ const LIBRARY = "julia_c"
 
 ## primitives
 
-"Whether the module is linked with a C module (a constant of the module)."
-linked() = ccall((:linked, LIBRARY), Bool, ())
-"The bytes of the C stack one call may use (`CLinkage(stack_limit)`)."
+"""
+Whether the module has the memory of C calls, where a pointer without owner is an address (a
+constant of the module).
+"""
+has_memory() = ccall((:has_memory, LIBRARY), Bool, ())
+"The bytes of the stack one call may use (`CLinkage(stack_limit)`; no limit on the module's own stack)."
 stack_limit() = ccall((:stack_limit, LIBRARY), Int, ())
-"The C stack pointer."
+"The stack pointer."
 stack_save() = ccall((:stack_save, LIBRARY), UInt64, ())
-"`n` bytes on the C stack, aligned to 16."
+"`n` bytes on the stack, aligned to 16."
 stack_alloc(n::UInt64) = ccall((:stack_alloc, LIBRARY), UInt64, (UInt64,), n)
-"The C stack pointer back to `sp`."
+"The stack pointer back to `sp`."
 stack_restore(sp::UInt64) = ccall((:stack_restore, LIBRARY), Cvoid, (UInt64,), sp)
 "`n` bytes of the C heap (0 if it has none)."
 malloc(n::UInt64) = ccall((:malloc, LIBRARY), UInt64, (UInt64,), n)
 "Frees the block `p` of the C heap."
 free(p::UInt64) = ccall((:free, LIBRARY), Cvoid, (UInt64,), p)
-"`memmove` within the C module's memory (`memory.copy`)."
+"`memmove` within the memory of C calls (`memory.copy`)."
 memmove(dst::UInt64, src::UInt64, n::UInt64) = ccall((:memmove, LIBRARY), Cvoid, (UInt64, UInt64, UInt64), dst, src, n)
-"`memset` of the C module's memory (`memory.fill`)."
+"`memset` of the memory of C calls (`memory.fill`)."
 memset(dst::UInt64, b::UInt8, n::UInt64) = ccall((:memset, LIBRARY), Cvoid, (UInt64, UInt8, UInt64), dst, b, n)
 """
 The number of bytes of the object `o` as Julia lays it out natively, for an object whose bytes
@@ -52,7 +56,7 @@ references or of elements holding references, a mutable object with a field that
 owner_nbytes(@nospecialize(o)) = ccall((:owner_nbytes, LIBRARY), Int, (Any,), o)
 """
 Copy the `n` bytes of `o` (a memory whose elements are stored as natively laid out, a string, a
-symbol) from its byte `off` to the C module's memory at `c`, or back (`back`), with one loop over
+symbol) from its byte `off` to the memory of C calls at `c`, or back (`back`), with one loop over
 its elements; false (doing nothing) for an object of another kind, or bytes that are not whole
 elements of its array.
 """
@@ -62,28 +66,28 @@ copy_elements(@nospecialize(o), off::Int, c::UInt64, n::Int, back::Bool) =
 """
     store_value(c, v)
 
-The isbits value `v` at `c` in the C module's memory, as C lays it out, each pointer in it as the
+The isbits value `v` at `c` in the memory of C calls, as C lays it out, each pointer in it as the
 address `to_c` gives it.
 """
 store_value(c::UInt64, v) = ccall((:store_value, LIBRARY), Cvoid, (UInt64, Any), c, v)
 """
     load_value(c, old) -> value
 
-The isbits value of `old`'s type at `c` in the C module's memory (`store_value`), each pointer in
+The isbits value of `old`'s type at `c` in the memory of C calls (`store_value`), each pointer in
 it as `back_pointer` gives it: as it was in `old`, owner included, if C did not change it.
 """
 @generated load_value(c::UInt64, old) = :(ccall((:load_value, LIBRARY), $old, (UInt64, Any), c, old))
 """
     store_fields(c, o)
 
-The isbits fields of the mutable object `o` at `c` in the C module's memory, as C lays them
+The isbits fields of the mutable object `o` at `c` in the memory of C calls, as C lays them
 out, each pointer in them as the address `to_c` gives it.
 """
 store_fields(c::UInt64, @nospecialize(o)) = ccall((:store_fields, LIBRARY), Cvoid, (UInt64, Any), c, o)
 """
     load_fields(c, o)
 
-The fields of the mutable object `o` set from the C module's memory at `c` (`store_fields`), each
+The fields of the mutable object `o` set from the memory of C calls at `c` (`store_fields`), each
 pointer in them as `back_pointer` gives it: as it was, owner included, if C did not change it.
 """
 load_fields(c::UInt64, @nospecialize(o)) = ccall((:load_fields, LIBRARY), Cvoid, (UInt64, Any), c, o)
@@ -116,16 +120,16 @@ c_free(p::Ptr{Cvoid}) = (ptr_owner(p) === nothing && free(UInt64(UInt(p))); noth
 end
 
 const OWNED_STORE = string(
-    "a pointer into a Julia object stored in the C module's memory: the C module cannot address ",
-    "Julia objects (pass the pointer as an argument of a ccall, which passes a copy of the object, ",
-    "or keep the data in C memory, Libc.malloc)")
+    "a pointer into a Julia object stored in the memory of C calls: the functions a ccall calls cannot ",
+    "address Julia objects (pass the pointer as an argument of a ccall, which passes a copy of the ",
+    "object, or keep the data in C memory: with a C module, Libc.malloc)")
 const NOT_ADDRESSABLE = string(
     "a pointer into a Julia object whose bytes are not laid out as natively (a memory of ",
     "references or of elements holding references, a mutable object with fields that are not ",
-    "isbits: references, unions) passed to a C function: C cannot be given a copy of it")
+    "isbits: references, unions) passed by a ccall: the function cannot be given a copy of it")
 const REALLOC_OWNED = "Libc.realloc of a pointer into a Julia object, not a block of the C module's heap"
 const FRAME_ORDER = string(
-    "the frame of a call into C is not the innermost one when the call ends (a call it made back ",
+    "the frame of a ccall is not the innermost one when the call ends (a call it made back ",
     "into the module trapped, leaving its frame, and the host returned to it): its copies cannot ",
     "be written back")
 
@@ -133,7 +137,7 @@ const FRAME_ORDER = string(
 @noinline throw_not_addressable() = c_error(NOT_ADDRESSABLE)
 @noinline throw_realloc_owned() = c_error(REALLOC_OWNED)
 @noinline function throw_c_oom(n::UInt64)
-    Core.println(Core.stderr, string("the C module's heap has no ", n, " bytes for the call"))
+    Core.println(Core.stderr, string("the memory of C calls has no room for ", n, " bytes of the call"))
     throw(OutOfMemoryError())
 end
 
@@ -142,7 +146,7 @@ end
 """
     Copy
 
-The copy of the object `owner` at `c` in the C module's memory, `n` bytes, for the call being
+The copy of the object `owner` at `c` in the memory of C calls, `n` bytes, for the call being
 made; `base` is the pointer to the owner's first byte (its address and the owner), from which
 an address in the copy is mapped back to a pointer into the owner (`from_c`). `kind`: `:bytes`
 (its bytes), `:elements` (a memory of isbits values holding pointers: its elements as C holds
@@ -163,10 +167,10 @@ end
 # when their call returns
 const COPIES = Copy[]
 const BLOCKS = UInt64[]
-# the bytes of the C stack the calls being made took
+# the bytes of the stack the calls being made took
 const STACK_USED = Ref(0)
 
-"What a call's frame releases: the C stack pointer, the copies, blocks and stack bytes before it."
+"What a call's frame releases: the stack pointer, the copies, blocks and stack bytes before it."
 struct Frame
     sp::UInt64
     ncopies::Int
@@ -230,7 +234,7 @@ end
     release_frame(frame)
 
 The end of the call `frame` began (it returned or threw): its copies dropped, its blocks of
-the C heap freed, the C stack pointer restored.
+the C heap freed, the stack pointer restored.
 """
 function release_frame(frame::Int)
     check_frame(frame)
@@ -249,8 +253,8 @@ end
 """
     scratch(n, align) -> address
 
-`n` bytes of the C module's memory for the call being made, aligned to `align` (a power of
-two): on the C stack while the call has used less than `stack_limit()` bytes of it, else a
+`n` bytes of the memory of C calls for the call being made, aligned to `align` (a power of
+two): on the stack while the call has used less than `stack_limit()` bytes of it, else a
 block of the C heap. The stack's allocations are aligned to 16 (`stack_alloc`), so a larger
 alignment takes `align - 16` bytes more; a block of the heap is taken `align - 1` bytes larger
 (malloc's alignment is the C module's) and its address rounded up.
@@ -284,7 +288,7 @@ end
 """
     to_c(p) -> address
 
-The address the pointer `p` stands for in the C module's memory: its address, without an
+The address the pointer `p` stands for in the memory of C calls: its address, without an
 owner; else the address in the copy of its owner made for the call (the first pointer of the
 call into the owner makes it).
 """
@@ -411,7 +415,7 @@ end
 "The copy `r` of `o`, of the type `T` (`fields_to_c`), written back (`close_frame`, `load_fields`)."
 fields_from_c(@nospecialize(o), @nospecialize(r), ::Type{T}) where {T} = load_fields((r::Copy).c, o::T)
 
-# copy the `n` bytes of the owner `o` from its base pointer `p` to the C module's memory at `c`,
+# copy the `n` bytes of the owner `o` from its base pointer `p` to the memory of C calls at `c`,
 # or back (`back`)
 function copy_bytes!(@nospecialize(o), c::UInt64, p::Ptr{UInt8}, n::Int, back::Bool)
     copy_elements(o, 0, c, n, back) && return nothing

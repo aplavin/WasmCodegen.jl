@@ -1,6 +1,6 @@
 // Persistent runner: NDJSON requests on stdin, one response per line.
-// {id, wasm (base64) | wasmId, fn, args: [{t, bits}], results: [t...], wasi?: {env, args, preopens},
-//  c?: {module, js}}
+// {id, wasm (base64) | wasmId, host: 'js' | 'wasi', fn, args: [{t, bits}], results: [t...],
+//  wasi?: {env, args, preopens}, c?: {module, js}}
 // (a request with `wasi` options runs a new instance of a WASI module, with those options)
 import { createInterface } from 'node:readline';
 import { WASI } from 'node:wasi';
@@ -19,10 +19,10 @@ const decoder = new TextDecoder();
 const wasiOut = path.join(fs.mkdtempSync(path.join(os.tmpdir(), 'wasmcodegen-')), 'out');
 const wasiOutFd = fs.openSync(wasiOut, 'a+');
 // a module compiled with `Config(host = :js)` runs with js/julia.mjs; one compiled with
-// `host = :wasi` (it exports its memory) with Node's WASI, as a WASI runtime runs it
-async function instantiate(mod, opts = {}) {
+// `host = :wasi` with Node's WASI, as a WASI runtime runs it
+async function instantiate(mod, kind, opts = {}) {
   const imports = WebAssembly.Module.imports(mod);
-  if (WebAssembly.Module.exports(mod).some((e) => e.name === 'memory' && e.kind === 'memory')) {
+  if (kind === 'wasi') {
     // (and the host's events, file modes and links, for `host_extensions = [:julia_io]`: the
     // events only for a module that imports them, whose calls may suspend)
     const io = imports.filter((imp) => imp.module === 'julia_io').map((imp) => imp.name);
@@ -167,7 +167,7 @@ rl.on('line', async (line) => {
     if (!m) {
       const bytes = Buffer.from(req.wasm, 'base64');
       const mod = await WebAssembly.compile(bytes, { builtins: ['js-string'] });
-      m = await instantiate(mod, req.wasi ?? (req.c ? { c: req.c } : undefined));
+      m = await instantiate(mod, req.host, req.wasi ?? (req.c ? { c: req.c } : undefined));
       req.wasi || modules.set(key, m);
     }
     takeOutput();

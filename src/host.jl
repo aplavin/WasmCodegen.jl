@@ -70,72 +70,74 @@ function staging_memory!(cgm::CGModule)
     end
 end
 
-## bytes for the imports a program declares (`Config(import_libraries)`)
-
-"""
-    import_bytes_base(cgm)
-
-Where the bytes of the arguments of an import are copied in the linear memory
-(`stage_import_bytes!`): from its start in a module for JavaScript, which has no other use of
-it, and after the runtime's part (`Runtime.Staging`) in one for WASI.
-"""
-import_bytes_base(cgm::CGModule) = cgm.config.host === :wasi ? Runtime.Staging.SIZE : UInt32(0)
-
-"""
-    import_bytes_func!(cgm) -> Func
-
-`jl_import_bytes(array, start, length, offset)`: copy `length` bytes of the byte array from
-`start` (0-based) to the linear memory at `offset`, first growing the memory to hold them (a
-trap if it cannot). The memory is exported as `memory` (`wasi_memory!`), for the host to read
-them.
-"""
-function import_bytes_func!(cgm::CGModule)
-    get!(cgm.helpers, :import_bytes) do
-        wasi_memory!(cgm)
-        arr = array_type!(cgm.types, I8)
-        f = add_func!(cgm.mod, "jl_import_bytes", ValType[RefType(arr, true), I32, I32, I32], ValType[])
-        b = Builder(cgm.mod, f)
-        # the end of the bytes (an i64: it may be past 4 GiB): past the memory's, grow it by the
-        # pages missing
-        stop, i = add_local!(f, I64), add_local!(f, I32)
-        emit!(b, :local_get, 3); emit!(b, :i64_extend_i32_u)
-        emit!(b, :local_get, 2); emit!(b, :i64_extend_i32_u); emit!(b, :i64_add); emit!(b, :local_set, stop)
-        emit!(b, :local_get, stop)
-        emit!(b, :memory_size, 0); emit!(b, :i64_extend_i32_u); emit!(b, :i64_const, 16); emit!(b, :i64_shl)
-        emit!(b, :i64_gt_u)
-        if!(b)
-        emit!(b, :local_get, stop); emit!(b, :i64_const, 0xffff); emit!(b, :i64_add)
-        emit!(b, :i64_const, 16); emit!(b, :i64_shr_u); emit!(b, :i32_wrap_i64)
-        emit!(b, :memory_size, 0); emit!(b, :i32_sub)
-        emit!(b, :memory_grow, 0); emit!(b, :i32_const, -1); emit!(b, :i32_eq)
-        if!(b); unreachable!(b); end!(b)
-        end!(b)
-        # memory[offset + i] = array[start + i], for i in 0:length-1
-        block!(b); loop!(b)
-        emit!(b, :local_get, i); emit!(b, :local_get, 2); emit!(b, :i32_ge_u); br_if!(b, 1)
-        emit!(b, :local_get, 3); emit!(b, :local_get, i); emit!(b, :i32_add)
-        emit!(b, :local_get, 0); emit!(b, :local_get, 1); emit!(b, :local_get, i); emit!(b, :i32_add)
-        emit!(b, :array_get_u, arr)
-        emit!(b, :i32_store8, 0, 0)
-        emit!(b, :local_get, i); emit!(b, :i32_const, 1); emit!(b, :i32_add); emit!(b, :local_set, i)
-        br!(b, 0)
-        end!(b); end!(b)
-        finish!(b)
-        f
-    end
-end
+## the memory of C calls (`clinkage.jl`)
 
 """
     c_memory!(cgm) -> LinearMemory
 
-The memory of the C module the module is linked with (`Config(c_linkage)`): its 64-bit memory,
-imported (`clinkage.jl`). The module has no memory of its own then.
+The memory of C calls (`clinkage.jl`), a 64-bit one (memory64), exported as `memory`, for the
+host's functions to address the data of their calls (`host.bytes` of `js/julia.mjs`): the memory
+of the C module the module is linked with (`Config(c_linkage)`), imported (the module has no
+memory of its own then); else the module's own, of a page at first, which its stack grows
+(`own_stack!`).
 """
 function c_memory!(cgm::CGModule)
     get!(cgm.helpers, :c_memory) do
+        has_c_memory(cgm) || error("WasmCodegen: the memory of C calls in a module without one")
         cl = cgm.config.c_linkage
-        cl === nothing && error("WasmCodegen: the C module's memory in a module without Config(c_linkage)")
-        add_memory!(cgm.mod, 0; index64=true, imported=(cl.import_module, cl.memory))
+        mem = cl === nothing ? add_memory!(cgm.mod, 1; index64=true) :
+              add_memory!(cgm.mod, 0; index64=true, imported=(cl.import_module, cl.memory))
+        add_export!(cgm.mod, "memory", mem)
+        mem
+    end
+end
+
+"""
+    own_stack!(fc) -> Dict(:save, :alloc, :restore => Func)
+
+The stack of the module's own memory of C calls (without a C module, `c_memory!`), for the
+space of its calls (`c_stack!`): `jl_c_stack_save() -> sp`, `jl_c_stack_alloc(n) -> address`
+and `jl_c_stack_restore(sp)`. Its pointer, a global, starts at 16 (address 0, a null pointer,
+is never one of its addresses) and grows up, by multiples of 16; past the memory's end, the
+memory grows by the pages missing (if it cannot, `Runtime.CLink.throw_c_oom`, as for the C
+module's heap). (`fc`: the function whose code first needs it.)
+"""
+function own_stack!(fc::FnCtx)
+    cgm = fc.cgm
+    get!(cgm.helpers, :own_stack) do
+        c_memory!(cgm)
+        sp = add_global!(cgm.mod, "jl_c_stack_pointer", I64, true, Inst[Inst(:i64_const, 16)])
+        save = add_func!(cgm.mod, "jl_c_stack_save", ValType[], ValType[I64])
+        b = Builder(cgm.mod, save)
+        emit!(b, :global_get, sp)
+        finish!(b)
+        restore = add_func!(cgm.mod, "jl_c_stack_restore", ValType[I64], ValType[])
+        b = Builder(cgm.mod, restore)
+        emit!(b, :local_get, 0); emit!(b, :global_set, sp)
+        finish!(b)
+        alloc = add_func!(cgm.mod, "jl_c_stack_alloc", ValType[I64], ValType[I64])
+        hfc = FnCtx(cgm, fc.info, nothing, Builder(cgm.mod, alloc))
+        b = hfc.b
+        a, stop = add_local!(alloc, I64), add_local!(alloc, I64)
+        emit!(b, :global_get, sp); emit!(b, :local_tee, a)
+        emit!(b, :local_get, 0); emit!(b, :i64_const, 15); emit!(b, :i64_add); emit!(b, :i64_const, -16); emit!(b, :i64_and)
+        emit!(b, :i64_add); emit!(b, :local_set, stop)
+        emit!(b, :local_get, stop)
+        emit!(b, :memory_size, 0); emit!(b, :i64_const, 16); emit!(b, :i64_shl)
+        emit!(b, :i64_gt_u)
+        if!(b)
+        emit!(b, :local_get, stop); emit!(b, :i64_const, 0xffff); emit!(b, :i64_add); emit!(b, :i64_const, 16); emit!(b, :i64_shr_u)
+        emit!(b, :memory_size, 0); emit!(b, :i64_sub)
+        emit!(b, :memory_grow, 0); emit!(b, :i64_const, -1); emit!(b, :i64_eq)
+        if!(b)
+        call_runtime!(hfc, Runtime.CLink.throw_c_oom, CGVal[CGVal(UInt64, Inline, LeafVal[0])])
+        is_unreachable(b) || unreachable!(b)
+        end!(b)
+        end!(b)
+        emit!(b, :local_get, stop); emit!(b, :global_set, sp)
+        emit!(b, :local_get, a)
+        finish!(b)
+        Dict(:save => save, :alloc => alloc, :restore => restore)
     end
 end
 
@@ -166,10 +168,9 @@ wasi_import!(cgm::CGModule, name::AbstractString, params::Vector{ValType}) =
 "The module's linear memory, for WASI's calls: one page, exported as `memory`."
 wasi_memory!(cgm::CGModule) = get!(cgm.helpers, :wasi_memory) do
     # (a module linked with a C module has only the C module's memory, whose bytes are the C
-    # module's to place: none of the fixed offsets of the module's own use of a memory)
+    # module's to place: none of the fixed offsets of WASI's use of a memory)
     cgm.config.c_linkage === nothing ||
-        unsupported("a linear memory of the module's own (WASI's, or the bytes of host imports) in ",
-                    "a module linked with a C module (Config(c_linkage))")
+        unsupported("a linear memory of the module's own (WASI's) in a module linked with a C module (Config(c_linkage))")
     mem = add_memory!(cgm.mod, 1)
     add_export!(cgm.mod, "memory", mem)
     mem

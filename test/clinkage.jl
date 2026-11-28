@@ -309,9 +309,10 @@ ct_wrap(n::Int) = (p = Ptr{Float64}(Libc.malloc(8n)); sum(unsafe_wrap(Array, p, 
         @ctest ct_types(1234567)
         @ctest ct_dynamic(5)
         @ctest ct_copies(7)
-        # the module's memory is the C module's
+        # the module's memory is the C module's, exported
         c = ccompile(ct_ptr_roundtrip, (Int,))
         @test c.cgm.mod.memory.imported == ("c", "memory") && c.cgm.mod.memory.index64
+        @test ("memory", c.cgm.mod.memory) in c.cgm.mod.exports
     else
         @test_skip "C linkage"
     end
@@ -360,7 +361,6 @@ ct_bad_i128(x::Int128) = ccall((:ct_mul64, libctest), Int64, (Int128, Int64), x,
 ct_bad_two(x::Int32) = ccall((:ct_mul32, libctest), Int32, (Int32, Int32), x, x) +
                        ccall((:ct_mul32, libctest), Int64, (Int64, Int64), Int64(x), Int64(x))
 ct_bad_ref_result() = ccall((:ct_get_io, libctest), Ref{CtIO}, ())
-ct_bad_bytes(v::Vector{UInt8}) = ccall((:send, "ct_host"), Cvoid, (Vector{UInt8},), v)
 # (a C library not linked: as without a C module)
 ct_other_lib(x::Int32) = ccall((:ct_mul32, "libother"), Int32, (Int32, Int32), x, x)
 # the library through a constant and a global variable holding the same value; a Symbol; a
@@ -428,15 +428,12 @@ end
                          (ct_bad_mutable, (CtMutable,), "CtMutable by value"),
                          (ct_bad_f16, (Float16,), "the type Float16, which no scalar"),
                          (ct_bad_i128, (Int128,), "the type Int128, which no scalar"),
-                         (ct_bad_two, (Int32,), "calls of the C function ct_mul32 with two Wasm types"),
-                         (ct_bad_ref_result, (), "the result type Ref{CtIO} (a pointer C returns is declared Ptr{CtIO})")]
+                         (ct_bad_two, (Int32,), "calls of the function ct_mul32 with two Wasm types"),
+                         (ct_bad_ref_result, (), "the result type Ref{CtIO} (a pointer the function returns is declared Ptr{CtIO})")]
         msg = ct_unsupported(f, T)
         @test msg isa String && occursin(what, msg) && occursin("ct_", msg)
         msg isa String && occursin(what, msg) || @info "unexpected" f msg
     end
-    msg = ct_unsupported(ct_bad_bytes, (Vector{UInt8},); config=test_config(import_libraries=["ct_host"],
-                                                                             c_linkage=CLinkage(libraries=[libctest])))
-    @test msg isa String && occursin("the linear memory is the C module's", msg)
     msg = ct_unsupported(ct_wrap, (Int,))
     @test msg isa String && occursin("unsafe_wrap: an array cannot share the bytes", msg)
     msg = ct_unsupported(ct_other_lib, (Int32,))
@@ -755,6 +752,37 @@ function ct_free_owned(n::Int)
     return sum(v)
 end
 
+# a host's function given a pointer, in a module linked with the C module: its copy in the C
+# module's memory (which the module exports, for `host.bytes`), on the C stack, restored after
+function ct_host_scale(n::Int)
+    sp = ccall((:emscripten_stack_get_current, libctest), UInt64, ())
+    v = [i / 2 for i in 1:n]
+    s = ccall((:scale, "ct_host"), Float64, (Ptr{Float64}, Csize_t, Float64), v, n, 3.0)
+    return (s, ccall((:ct_sum_f64, libctest), Float64, (Ptr{Float64}, Csize_t), v, n),
+            ccall((:emscripten_stack_get_current, libctest), UInt64, ()) == sp)
+end
+
+"`fn(args...)` of the module `c`, linked with the C library, with js/julia.mjs and the host's `libs` (JavaScript): a string."
+function run_c_host(c, fn, libs, args...)
+    dir = mktempdir()
+    write(joinpath(dir, "m.wasm"), c.bytes)
+    cwasm = replace(CTEST_JS[], r"\.m?js$" => ".wasm")
+    write(joinpath(dir, "run.mjs"), """
+    import fs from 'node:fs';
+    import { instantiate } from $(repr(WasmCodegen.JS_HOST));
+    const { default: createC } = await import($(repr("file://" * CTEST_JS[])));
+    let c;
+    await createC({ instantiateWasm(imports, done) {
+      WebAssembly.instantiate(fs.readFileSync($(repr(cwasm))), imports)
+        .then(({ instance }) => { c = instance.exports; done(instance); });
+      return {};
+    } });
+    const { instance } = await instantiate(fs.readFileSync($(repr(joinpath(dir, "m.wasm")))), { imports: (host) => ({ c, ...($libs)(host) }) });
+    process.stdout.write(String(instance.exports.$fn($(join(("$(a)n" for a in args), ", ")))));
+    """)
+    return read(`$(node_cmd()) $(joinpath(dir, "run.mjs"))`, String)
+end
+
 @testset "C linkage: pointers into Julia objects" begin
     if HAS_C_TOOLCHAIN
         @ctest ct_refs(Int8(-3), 0x1234, Int32(77), Int64(-9), 1.5f0, 3.25, false)
@@ -782,6 +810,13 @@ end
         @test ccompile(ct_control, (Int,)).cgm.exceptions === :control
         @test crun(ct_control, 4) == (3, 12.0, true)
         @test crun(ct_free_owned, 4) == 10.0
+        c = WasmCodegen.compile(ct_host_scale, (Int,); config=test_config(import_libraries=["ct_host"], c_linkage=CLinkage(libraries=[libctest])))
+        @test only(f for f in c.cgm.mod.funcs if f.imported == ("ct_host", "scale")).params == ValType[I64, I64, F64]
+        libs = """(host) => ({ ct_host: { scale: (p, n, x) => {
+          const v = new Float64Array(host.bytes(p, 8n * n).buffer, Number(p), Number(n));
+          let s = 0; for (let i = 0; i < v.length; i++) { s += v[i]; v[i] *= x; } return s; } } })"""
+        # (the host's sum, C's of the vector the host scaled: `ct_sum_f64` weighs `a[i]` by `i + 1`)
+        @test run_c_host(c, "ct_host_scale", libs, 1000) == "250250,$(Int(sum(3 * (i / 2) * i for i in 1:1000))),1"
         @test ct_ref_fields_dynamic(2.0) == 1.0
         @test crun(ct_ref_fields_dynamic, 2.0)[1] === :trap
         @test occursin(WasmCodegen.Runtime.CLink.NOT_ADDRESSABLE, LAST_OUTPUT[])

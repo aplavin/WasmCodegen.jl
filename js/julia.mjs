@@ -20,11 +20,14 @@
 // those of the process that compiled it).
 //
 // `imports` are the functions of the libraries the program declares (`Config(import_libraries)`),
-// as import modules (`{ lib: { name: f } }`), or a function of the host returning them. A
-// `Vector{UInt8}`, `String` or `Memory{UInt8}` argument of one is two arguments, the offset and
-// the length of its bytes in the module's memory, which `host.bytes(offset, length)` gives as a
-// Uint8Array (and `host.string(offset, length)` decoded from UTF-8). The bytes are the
-// argument's until the function returns, or until it calls the module: copy them to keep them.
+// as import modules (`{ lib: { name: f } }`), or a function of the host returning them. They are
+// called by the C ABI of wasm64: a pointer argument (`Ptr{T}`, `Ref{T}`, `Cstring`) is a BigInt,
+// the position of its data in the module's memory, which `host.bytes(position, length)` gives as
+// a Uint8Array (and `host.string(position, length)` decoded from UTF-8); the position and length
+// may be numbers or BigInts. A pointer into a Julia object (an array, a string) is to a copy of it
+// made for the call, written back into the object when the function returns: what the function
+// writes there the program sees, and the bytes are the function's until it returns (copy them to
+// keep them).
 //
 //   const { instance } = await instantiate(bytes, {
 //     imports: (host) => ({ mylib: { send: (p, n) => deliver(host.bytes(p, n).slice()) } }),
@@ -94,9 +97,9 @@ const cStrings = (strs) => strs.map((x) => new TextEncoder().encode(x + '\0'));
 
 /**
  * The imports of a module (both interfaces), to instantiate it with:
- * `{ imports, attach(instance), flush(), bytes(offset, length), string(offset, length) }`.
+ * `{ imports, attach(instance), flush(), bytes(position, length), string(position, length) }`.
  * `attach` gives the host the instance's memory, if it exports one (a WASI module, or one
- * passing bytes to `imports`), and runs a WASI module's initialization (`_initialize`), as
+ * calling `imports` with pointers), and runs a WASI module's initialization (`_initialize`), as
  * WASI hosts do; a JavaScript module initializes as it is instantiated.
  */
 export function createHost({ write, args = [], env = {}, imports = {} } = {}) {
@@ -283,11 +286,11 @@ export function createHost({ write, args = [], env = {}, imports = {} } = {}) {
       instance.exports._initialize?.();
     },
     flush() { out.flush?.(); },
-    // the bytes of an argument of a declared import, in the memory (a view: the memory's
+    // the bytes at a pointer a declared import is given, in the memory (a view: the memory's
     // buffer is another once the module grows it)
-    bytes: (offset, length) => new Uint8Array(memory.buffer, offset >>> 0, length >>> 0),
+    bytes: (position, length) => new Uint8Array(memory.buffer, Number(position), Number(length)),
     // (a leading U+FEFF is the string's, not a byte order mark)
-    string: (offset, length) => new TextDecoder('utf-8', { ignoreBOM: true }).decode(host.bytes(offset, length)),
+    string: (position, length) => new TextDecoder('utf-8', { ignoreBOM: true }).decode(host.bytes(position, length)),
   };
   // (by own properties: a library may be named as an Object's property, "constructor")
   for (const [lib, funcs] of Object.entries(typeof imports === 'function' ? imports(host) : imports)) {

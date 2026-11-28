@@ -77,34 +77,48 @@ instance.exports.f(100n);
 ```
 
 A program can call functions of a host of its own: `Config(import_libraries = ["lib"])` makes a
-`ccall((:name, "lib"), ...)` a call of the Wasm import `lib.name`. The arguments and the result
-are 32- and 64-bit integers, and an argument may also be bytes (`Vector{UInt8}`, `String`,
-`Memory{UInt8}`), which the import gets as their offset and length in the module's `memory`:
+`ccall((:name, "lib"), ...)` a call of the Wasm import `lib.name`, by the C ABI of wasm64, as a
+call into a C library (below): integers and floats as they are, structs by value, varargs, and
+pointers (`Ptr{T}`, `Ref{T}`, `Cstring`) as 64-bit addresses (BigInts) in the module's `memory`.
+A pointer into a Julia object (an array, a string, a `Ref`) is the address of a copy of the
+object made for the call and written back into it after the call:
 
 ```julia
 using WasmCodegen
-send(n::Int) = (ccall((:message, "page"), Cvoid, (Vector{UInt8},), fill(0x2a, n)); n)
-c = WasmCodegen.compile(send, (Int,); config = WasmCodegen.Config(import_libraries = ["page"]))
-write("send.wasm", c.bytes)   # imports page.message(offset, length), exports memory
+send(n::Int) = (v = fill(0x2a, n); ccall((:message, "page"), Cvoid, (Ptr{UInt8}, Csize_t), v, n); n)
+doubled(n::Int) = (v = Float32.(1:n); ccall((:double, "page"), Cvoid, (Ptr{Float32}, Csize_t), v, n); sum(v))
+c = WasmCodegen.compile([(send, (Int,)), (doubled, (Int,))];
+                        config = WasmCodegen.Config(import_libraries = ["page"]))
+write("send.wasm", c.bytes)   # imports page.message(position, length), exports memory
 ```
 
 ```js
 const { instance } = await instantiate(fs.readFileSync('send.wasm'), {
-  imports: (host) => ({ page: { message: (offset, length) => deliver(host.bytes(offset, length).slice()) } }),
+  imports: (host) => ({ page: {
+    message: (p, n) => deliver(host.bytes(p, n).slice()),
+    double: (p, n) => {
+      const b = host.bytes(p, 4n * n), v = new Float32Array(b.buffer, b.byteOffset, Number(n));
+      for (let i = 0; i < v.length; i++) v[i] *= 2;   // written back into the Julia vector
+    },
+  } }),
 });
 instance.exports.send(1024n);
+instance.exports.doubled(3n);   // 12
 ```
 
-`host.bytes` is a `Uint8Array` view of the memory, and `host.string` decodes it from UTF-8. The
-bytes are a copy the module makes for the call, valid only until the import returns: a call
-from the import back into the module may overwrite them, and growing the memory detaches
-existing views, so copy them (`.slice()`) to keep them. `examples/jsbytes` gives a message to a page this way, and compares
-it with reading it by calls of an export.
+`host.bytes(position, length)` is a `Uint8Array` view of the memory (`host.string` decodes it
+from UTF-8). The copy is the function's until it returns: a call from the function back into the
+module may grow the memory, which detaches existing views, so copy the bytes (`.slice()`) to keep
+them. A module without a C module has a memory of its own for this, whose stack holds a call's
+copies; for `host = :wasi`, whose memory is WASI's, the imports take scalars only.
+`examples/jsbytes` gives a message to a page this way, and compares it with reading it by calls
+of an export.
 
 A program can also call a C library compiled to Wasm, linked with the module at instantiation:
 `Config(c_linkage = CLinkage(libraries = [libfoo]))` makes a `ccall((:name, libfoo), ...)` a
 call of the export `name` of a C module for wasm64 (emscripten's `-m64`), whose memory the
-module imports as its own, as unmodified bindings (CImGui.jl's) call it natively. `libfoo` is
+module imports as its own (and exports as `memory`), as unmodified bindings (CImGui.jl's) call
+it natively. `libfoo` is
 the library's identity, its value when the module is compiled (a JLL's path). Arguments and
 results follow the C ABI (structs by value, results by sret, varargs); a pointer without owner
 is an address in the C module's memory (`Libc.malloc`, C's results, `unsafe_load` and

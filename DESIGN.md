@@ -306,7 +306,8 @@ Random writes `UInt64`s into a `Vector{UInt8}`). A `Ptr` is two leaves (`pointer
   32 bits, plus the byte offset, so comparisons and differences behave as natively; integer
   operations on pointers are operations on their addresses;
 - its **owner**, the object it points into (a Memory, a String, a `Ref`), or null for a
-  pointer made from an integer, which cannot be dereferenced.
+  pointer made from an integer, which cannot be dereferenced (but as an address in the
+  memory of C calls, section 11, in a module that has one).
 
 Pointer arithmetic moves the address and keeps the owner, and both cross calls with the
 pointer, as any value's leaves do. Memory is addressed by bytes as Julia lays it out, so a
@@ -632,18 +633,20 @@ native code does.
     previous directory by its path, not an fd.
 
   The program's own imports (`Config(import_libraries)`, either host) are calls of Wasm
-  imports of the libraries it declares, with integer arguments and results, and bytes
-  (`Vector{UInt8}`, `String`, `Memory{UInt8}`) as arguments. A Wasm GC array is opaque to
-  JavaScript, and Wasm has no bulk copy between arrays and the linear memory, so a call copies
-  the bytes to the linear memory (a loop, `jl_import_bytes`, growing the memory as needed) and
-  passes their offset and length: from the memory's start for `:js` (whose modules have a
-  memory only for this, exported as `memory`), after `Runtime.Staging` for `:wasi`. The bytes
-  are the import's until it returns: the next call with bytes, which may be one the import
-  makes back into the module, writes over them, and growing the memory replaces its buffer.
-  They are a copy, in one direction: natively a `ccall` passes the array itself, which a C
-  function may write, but what the import writes there the program does not see. (Such a
-  module exports its memory as a WASI module does, so its entry points cannot be named
-  `memory` or `_initialize`, which a host takes for WASI's.)
+  imports of the libraries it declares, by the C ABI of wasm64, as calls into a C module are
+  (section 11, which describes them): scalars, structs by value, varargs, and pointers as
+  64-bit addresses in the memory of C calls, a pointer into a Julia object the address of a
+  copy of the object, written back after the call. A Wasm GC array is opaque to JavaScript, so
+  the copy is what the host's function reads and writes (`host.bytes(position, length)` of
+  `js/julia.mjs`). Without a C module that memory is the module's own, a 64-bit one exported as
+  `memory`, of a page at first: its stack (a global pointer from 16, growing up and growing the
+  memory as needed, `own_stack!`; an `OutOfMemoryError` when the memory cannot grow, as when
+  the C module's heap is full) holds all of a call's space, its copies included, released when
+  the call returns or throws (after a trap, lost: section 11); with one, the C module's memory
+  and stack (section 11). A module for `:wasi` has WASI's memory, 32-bit, so its imports take scalars only (a pointer, a
+  struct by value of more than a scalar or varargs is an unsupported construct). (A module that
+  may have the memory of C calls exports it as a WASI module does, so its entry points cannot
+  be named `memory` or `_initialize`, which a host takes for WASI's.)
 
   The test runner (`test/runner.mjs`) runs `:js` modules with `js/julia.mjs` and `:wasi`
   ones with Node's `node:wasi`; `WASMCODEGEN_TEST_HOST=wasi` runs the suite for WASI.
@@ -730,15 +733,15 @@ C owns.
   global, a value of another type: a handle, a function) is an unsupported construct saying so,
   never taken for a bare name (`ccall(:malloc, ...)`, `Libc`'s allocator). Without a C module
   libraries are resolved as before (constant strings only), so nothing changes. Only `host =
-  :js`: WASI's calls pass data in a memory of the module's own, at offsets of its own, as do the
-  byte arguments of `import_libraries`' imports (an unsupported construct with a C module); none
-  may write the C module's memory. For the same reason a C module cannot be combined with
+  :js`: WASI's calls pass data in a memory of the module's own, at offsets of its own, which
+  may not write the C module's memory. For the same reason a C module cannot be combined with
   `tasks = :jspi` or `host_extensions = [:julia_io]`, which need WASI's host (an
   `ArgumentError` says so).
 - **Pointers without owner are C addresses** (`pointers.jl`). The null owner of a pointer made
-  from an integer (section 5) is the C module's memory, as natively: a load or store through
-  one is the memory's instruction for each primitive leaf (little-endian, as Julia lays out
-  isbits values; a `Ptr` stored as its address, loaded without owner). Where the owner is known
+  from an integer (section 5) is the memory of C calls (the C module's, or the module's own for
+  host imports, section 8), as natively: a load or store through one is the memory's
+  instruction for each primitive leaf (little-endian, as Julia lays out isbits values; a `Ptr`
+  stored as its address, loaded without owner). Where the owner is known
   to be null where the pointer is compiled (made from an integer, a C function's result,
   loaded from C memory, or moved from one of these: the owner leaf is the constant null), that
   is all; where it is known only at run time (an argument), a test of the owner chooses between
@@ -748,11 +751,12 @@ C owns.
   two C addresses is `memory.copy`, `memset` of one `memory.fill`, and a copy between C memory
   and an array whose elements are laid out as natively one loop over the elements. `Libc.malloc`,
   `calloc`, `realloc` and `free` are the C module's (`free` of a pointer into a Julia object does
-  nothing, as before: the object is the collector's). Without a C module nothing changes: such
-  a pointer cannot be dereferenced. `unsafe_wrap` of a pointer is unsupported: an array cannot
-  share bytes of the linear memory.
-- **Calls** are calls of the import of the C function, one per name (calls declaring
-  signatures of other Wasm types are an error), whose Wasm type the C ABI of wasm64 gives the
+  nothing, as before: the object is the collector's). Without the memory of C calls nothing
+  changes: such a pointer cannot be dereferenced. `unsafe_wrap` of a pointer is unsupported: an
+  array cannot share bytes of the linear memory.
+- **Calls** are calls of the import of the C function (`import_module.name`, or `lib.name` for
+  a library of host imports), one per name (calls declaring signatures of other Wasm types are
+  an error), whose Wasm type the C ABI of wasm64 gives the
   declared signature (clang's `WebAssemblyABIInfo`, measured in `cimgui-wasm64`): integers of up
   to 32 bits and `Bool` are `i32`s, extended by their signedness (an enum's integer's), 64-bit
   ones `i64`s, floats `f32` and `f64`, pointers (`Ptr`, `Ref`, `Cstring`, `Cwstring`) `i64`
@@ -819,7 +823,8 @@ C owns.
   aligned to 16, emscripten's `malloc` only to 8, so a block for a 16-aligned `Int128` struct is
   taken larger and its address rounded up). All is released when the call returns, and when a
   Julia exception leaves it (a `try_table` catching every exception releases it and throws the
-  exception on): an error of a copy, or later of a C function's callback.
+  exception on): an error of a copy, or of an export the function called. (Without a C module,
+  for host imports, all of it is on the module's own stack, which has no limit: section 8.)
 - **Frames nest.** The function a call calls may call the module back (a host's function
   calling an export), whose calls open frames of their own: each call's copies are its frame's,
   so a nested call copies an object an outer call passes again (the outer call's write-back,

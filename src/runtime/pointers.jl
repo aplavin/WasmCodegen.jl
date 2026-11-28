@@ -4,8 +4,8 @@
 
 "`memmove(dst, src, n)`: the `n` bytes at `src` copied to `dst`, which may overlap."
 function ptr_memmove(dst::Ptr{UInt8}, src::Ptr{UInt8}, n::UInt)
-    if CLink.linked()
-        # with a C module, a pointer without owner is an address in its memory: between two,
+    if CLink.has_memory()
+        # with the memory of C calls, a pointer without owner is an address in it: between two,
         # `memory.copy`; between one and an array whose elements are laid out as natively, one
         # loop over the elements (`CLink.copy_elements`), else the loops below
         od, os = ptr_owner(dst), ptr_owner(src)
@@ -72,8 +72,8 @@ end
 
 "`memset(p, b, n)`: the `n` bytes at `p` set to `b`."
 function ptr_memset(p::Ptr{UInt8}, b::UInt8, n::UInt)
-    # (an address in the memory of a C module: `memory.fill`)
-    if CLink.linked() && ptr_owner(p) === nothing
+    # (an address in the memory of C calls: `memory.fill`)
+    if CLink.has_memory() && ptr_owner(p) === nothing
         CLink.memset(UInt64(UInt(p)), b, UInt64(n))
         return p
     end
