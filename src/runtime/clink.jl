@@ -354,8 +354,10 @@ back_pointer(a::UInt64, old::Ptr{Cvoid}) = a == c_address(old) ? old : from_c(a)
 # index. Of a memory of values holding pointers (`Vector{String}` as `Ptr{Cstring}`, which Base
 # makes a vector of pointers, an array of structs with pointer fields) and of a mutable object
 # whose fields hold pointers (a `Ref{Ptr{T}}` out-parameter, a `Ref` of such a struct), their
-# values with each pointer passed as a pointer argument is (`elements_to_c`, `fields_to_c`); of
-# others, the bytes (of a string or symbol, and the NUL after them)
+# values with each pointer passed as a pointer argument is (`elements_to_c`, `fields_to_c`), as
+# are those of a memory of isbits values stored as references (of more than
+# `MAX_INLINE_LEAVES` leaves); of others, the bytes (of a string or symbol, and the NUL after
+# them)
 function copy_owner!(@nospecialize(o), base::Ptr{Cvoid})
     # (the copy is pushed first, those of the objects its pointers point into after it)
     k = length(COPIES) + 1
@@ -371,9 +373,9 @@ function copy_owner!(@nospecialize(o), base::Ptr{Cvoid})
 end
 
 """
-The copy of `o`, a memory of type `T` whose elements are isbits values holding pointers
-(`c_elements_owner`), whose base pointer is `b` (`copy_owner!`): its elements as C holds them,
-each pointer in them as a pointer argument is passed (`store_value`).
+The copy of `o`, a memory of type `T` whose elements are isbits values holding pointers or
+stored as references (`c_elements_owner`), whose base pointer is `b` (`copy_owner!`): its
+elements as C holds them, each pointer in them as a pointer argument is passed (`store_value`).
 """
 function elements_to_c(@nospecialize(o), @nospecialize(b), ::Type{T}) where {T}
     o = o::T

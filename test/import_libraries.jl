@@ -241,6 +241,83 @@ end
 jsp_trap_outer(n::Int) = (v = zeros(n); ccall((:trap_outer, "jsp_test"), Cvoid, (Ptr{Float64}, Csize_t), v, n); sum(v))
 jsp_after(x::Float64) = (JSP_SHARED .= x; jsp_inner(2.0))
 
+# arrays of isbits values the module stores as references (of more than `MAX_INLINE_LEAVES`
+# leaves: a uniform tuple, a mixed struct with padding, a struct holding such a tuple), and such
+# a struct by value and as a result: their copies laid out as natively, written back
+struct JspBig
+    a::NTuple{40,Float32}
+    b::UInt8
+    c::NTuple{30,UInt32}
+    d::Bool
+    e::Int16
+    f::NTuple{33,Int8}
+    g::Float64
+end
+struct JspHoldsBig
+    t::NTuple{65,Float32}
+    k::Int32
+end
+jsp_mkbig(k::Int) = JspBig(ntuple(i -> Float32(i) / 4, Val(40)), UInt8(k), ntuple(i -> UInt32(i * k), Val(30)), isodd(k),
+                         Int16(-k), ntuple(i -> Int8(i - k), Val(33)), k / 3)
+function jsp_big_tuple(n::Int)
+    v = [ntuple(i -> Float32(i + k), Val(65)) for k in 1:n]
+    s = ccall((:big_tuple, "jsp_test"), Float64, (Ptr{NTuple{65,Float32}}, Csize_t), v, n)
+    return v == [ntuple(i -> 2 * Float32(i + k), Val(65)) for k in 1:n] ? s : -1.0
+end
+function jsp_big_mixed(n::Int)
+    m = [jsp_mkbig(k) for k in 1:n]
+    s = ccall((:big_mixed, "jsp_test"), Float64, (Ptr{JspBig}, Csize_t), m, n)
+    ok = all(1:n) do k
+        x, y = m[k], jsp_mkbig(k)
+        x.a == y.a && x.b == y.b && x.c[1] == 7 && all(i -> x.c[i] == y.c[i], 2:30) && x.d == y.d && x.e == y.e &&
+            x.f[1] == -5 && all(i -> x.f[i] == y.f[i], 2:33) && x.g == y.g + 1
+    end
+    return ok ? s : -1.0
+end
+function jsp_holds_big(n::Int)
+    h = [JspHoldsBig(ntuple(i -> Float32(k * i), Val(65)), Int32(k)) for k in 1:n]
+    s = ccall((:holds_big, "jsp_test"), Float64, (Ptr{JspHoldsBig}, Csize_t), h, n)
+    ok = all(k -> h[k].k == k + 1 && h[k].t[1] == 100 && all(i -> h[k].t[i] == k * i, 2:65), 1:n)
+    return ok ? s : -1.0
+end
+jsp_big_byval(k::Int) = (r = ccall((:big_byval, "jsp_test"), JspBig, (JspBig,), jsp_mkbig(k)); y = jsp_mkbig(k);
+                         r.a == y.a && r.c == y.c && r.f == y.f && (r.b, r.d, r.e) == (y.b, y.d, y.e) ? r.g : -1.0)
+const JSP_BIG_LIB = let o(k) = Int(fieldoffset(JspBig, k)), sz = sizeof(JspBig), ot = Int(fieldoffset(JspHoldsBig, 2))
+    """(host) => {
+  const dv = (p, n) => { const b = host.bytes(p, n); return new DataView(b.buffer, b.byteOffset, n); };
+  return { jsp_test: {
+    big_tuple: (p, k) => {
+      const f = new Float32Array(host.bytes(p, 260 * Number(k)).buffer, Number(p), 65 * Number(k));
+      let s = 0; for (let i = 0; i < f.length; i++) { s += f[i]; f[i] *= 2; } return s;
+    },
+    big_mixed: (p, k) => {
+      let s = 0;
+      for (let j = 0; j < Number(k); j++) {
+        const d = dv(Number(p) + j * $sz, $sz);
+        s += d.getFloat32($(o(1)) + 39 * 4, true) + d.getUint8($(o(2))) + d.getUint32($(o(3)) + 29 * 4, true) +
+             d.getUint8($(o(4))) + d.getInt16($(o(5)), true) + d.getInt8($(o(6)) + 32) + d.getFloat64($(o(7)), true);
+        d.setUint32($(o(3)), 7, true); d.setInt8($(o(6)), -5); d.setFloat64($(o(7)), d.getFloat64($(o(7)), true) + 1, true);
+      }
+      return s;
+    },
+    holds_big: (p, k) => {
+      let s = 0;
+      for (let j = 0; j < Number(k); j++) {
+        const d = dv(Number(p) + j * $(sizeof(JspHoldsBig)), $(sizeof(JspHoldsBig)));
+        s += d.getFloat32(64 * 4, true) + d.getInt32($ot, true);
+        d.setInt32($ot, d.getInt32($ot, true) + 1, true);
+        d.setFloat32(0, 100, true);
+      }
+      return s;
+    },
+    big_byval: (ret, pa) => {
+      host.bytes(ret, $sz).set(host.bytes(pa, $sz));
+      const d = dv(ret, $sz); d.setFloat64($(o(7)), 2 * d.getFloat64($(o(7)), true), true);
+    },
+  } };
+}"""
+end
+
 jsp_unsupported(f, at; config) = try
     WasmCodegen.compile(f, at; config)
     nothing
@@ -340,6 +417,16 @@ end
                                                        config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
     end
     @test WasmCodegen.compile([Entry(identity, (Int,); name = "_initialize")]).bytes isa Vector{UInt8}
+    # arrays of isbits values stored as references, and such a struct by value and by sret
+    c = WasmCodegen.compile([(jsp_big_tuple, (Int,)), (jsp_big_mixed, (Int,)), (jsp_holds_big, (Int,)), (jsp_big_byval, (Int,))];
+                            config = WasmCodegen.Config(import_libraries = ["jsp_test"]))
+    @test filter(x -> x[1] == "jsp_test", import_list(c))[1] == ("jsp_test", "big_byval", ValType[I64, I64], ValType[])
+    r, _ = run_js_calls(c, JSP_BIG_LIB, [("jsp_big_tuple", Any[3]), ("jsp_big_mixed", Any[3]), ("jsp_holds_big", Any[2]),
+                                         ("jsp_big_byval", Any[5])])
+    @test parse(Float64, r[1]) == sum(Float64(i + k) for i in 1:65, k in 1:3)
+    @test parse(Float64, r[2]) ≈ sum(k -> 10 + k + 30k + isodd(k) - k + (33 - k) + k / 3, 1:3)
+    @test parse(Float64, r[3]) == sum(k -> 65k + k, 1:2)
+    @test parse(Float64, r[4]) == 2 * (5 / 3)
     # (the module's memory limited to 2 pages, in its bytes: a copy of 200 kB cannot be made; the
     # call's space released after)
     c = WasmCodegen.compile(jsp_oom, (Int,); config = WasmCodegen.Config(import_libraries = ["jsp_test"]))

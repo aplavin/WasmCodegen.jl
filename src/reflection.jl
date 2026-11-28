@@ -551,19 +551,21 @@ The functions `Runtime.by_type` calls by the type of a value, and the types of t
 has a case for (of the module's concrete types): `Base.wait` of each type Base has a `wait`
 for (`Runtime.Tasks.wait_as`, for `@sync`), `showerror` of each exception type whose
 `showerror` the module can compile, as juliac checks code (`Runtime.showerror_as`, for
-`Host.error_text`), and the copies of the objects holding pointers a call into a C module
-copies element by element (`Runtime.CLink`).
+`Host.error_text`), and the copies a call by the C ABI makes value by value of the memories
+of values holding pointers or stored as references, and of the mutable objects whose fields
+hold pointers (`Runtime.CLink`). (Each is a function of the `CGModule` and the type.)
 """
 const BY_TYPE_CASES = IdDict{Any,Function}(
-    Runtime.Tasks.wait_as => (world, @nospecialize(T)) ->
-        !(T <: Task) && !(T <: Base.UnwrapTaskFailedException) && hasmethod(Base.wait, Tuple{T}; world),
-    Runtime.showerror_as => (world, @nospecialize(T)) -> T <: Exception && trim_safe_showerror(T, world),
-    # the copies for a call into a C module of the memories of values holding pointers, and of
-    # the mutable objects whose fields hold pointers (`Runtime.CLink`), value by value, and back
-    Runtime.CLink.elements_to_c => (world, @nospecialize(T)) -> c_elements_owner(T),
-    Runtime.CLink.elements_from_c => (world, @nospecialize(T)) -> c_elements_owner(T),
-    Runtime.CLink.fields_to_c => (world, @nospecialize(T)) -> c_fields_owner(T),
-    Runtime.CLink.fields_from_c => (world, @nospecialize(T)) -> c_fields_owner(T))
+    Runtime.Tasks.wait_as => (cgm, @nospecialize(T)) ->
+        !(T <: Task) && !(T <: Base.UnwrapTaskFailedException) && hasmethod(Base.wait, Tuple{T}; world=cgm.world.world),
+    Runtime.showerror_as => (cgm, @nospecialize(T)) -> T <: Exception && trim_safe_showerror(T, cgm.world.world),
+    # the copies for a call by the C ABI of the memories of values holding pointers or stored
+    # as references, and of the mutable objects whose fields hold pointers (`Runtime.CLink`),
+    # value by value, and back
+    Runtime.CLink.elements_to_c => (cgm, @nospecialize(T)) -> c_elements_owner(cgm.types, T),
+    Runtime.CLink.elements_from_c => (cgm, @nospecialize(T)) -> c_elements_owner(cgm.types, T),
+    Runtime.CLink.fields_to_c => (cgm, @nospecialize(T)) -> c_fields_owner(T),
+    Runtime.CLink.fields_from_c => (cgm, @nospecialize(T)) -> c_fields_owner(T))
 
 # whether `showerror(::IOBuffer, ::T)` is trim-safe in `world` (once per type, for the world
 # last asked about: the answers of another world are dropped)
@@ -602,7 +604,6 @@ end
 # of cases added)
 function add_by_type_cases!(cgm::CGModule)
     n = 0
-    world = cgm.world.world
     for f in get(cgm.helpers, :by_type, Any[])::Vector{Any}
         cases = get!(() -> Dict{Int,FuncInfo}(), cgm.helpers, (:by_type_cases, f))::Dict{Int,FuncInfo}
         seen = get!(() -> Set{Int}(), cgm.helpers, (:by_type_seen, f))::Set{Int}
@@ -610,7 +611,7 @@ function add_by_type_cases!(cgm::CGModule)
         for (id, T) in enumerate(copy(cgm.types.typelist))
             id in seen && continue
             push!(seen, id)
-            (T isa DataType && isconcretetype(T) && applies(world, T)) || continue
+            (T isa DataType && isconcretetype(T) && applies(cgm, T)) || continue
             cases[id] = runtime_function!(cgm, f, (Any, Any, Type{T}))
             n += 1
         end

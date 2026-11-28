@@ -789,7 +789,9 @@ C owns.
   structs with pointer fields) and the fields of a mutable object holding pointers (a
   `Ref{Ptr{T}}` out-parameter, a `Ref` of such a struct, a mutable struct by
   `pointer_from_objref`) are copied as C lays them out, each pointer in them passed as above,
-  recursively. A mutable object with fields that are not isbits (references, inline unions)
+  recursively; so are the values of a memory of isbits values the module stores as references
+  (of more than `MAX_INLINE_LEAVES` leaves, or holding such a value), field by field where a
+  value's leaves are not its primitive ones (as are structs by value and results by sret). A mutable object with fields that are not isbits (references, inline unions)
   cannot be given to C as a copy: an unsupported construct where the pointer's object is known
   when compiling, else an error when the call is made.
   After the call, every copy of a mutable object is written back, whichever pointer, if any,

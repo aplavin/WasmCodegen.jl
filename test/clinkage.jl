@@ -752,6 +752,46 @@ function ct_free_owned(n::Int)
     return sum(v)
 end
 
+# arrays of isbits values the module stores as references (of more than `MAX_INLINE_LEAVES`
+# leaves: a uniform tuple, a mixed struct with padding, a struct holding such a tuple): their
+# copies laid out as natively, read by C through pointers into elements, and written back
+struct CtBigMixed
+    a::NTuple{40,Float32}
+    b::UInt8
+    c::NTuple{30,UInt32}
+    d::Bool
+    e::Int16
+    f::NTuple{33,Int8}
+    g::Float64
+end
+struct CtHoldsBig
+    t::NTuple{65,Float32}
+    k::Int32
+end
+function ct_big_elements(n::Int)
+    v = [ntuple(i -> Float32(i + k), Val(65)) for k in 1:n]
+    s = ccall((:ct_sum_f32, libctest), Float32, (Ptr{NTuple{65,Float32}}, Cint), v, 65n)
+    GC.@preserve v ccall((:ct_fill_i32, libctest), Cvoid, (Ptr{Int32}, Csize_t, Int32), Ptr{Int32}(pointer(v, 2)) + 4, 3, Int32(7))
+    m = [CtBigMixed(ntuple(i -> Float32(i) / 4, Val(40)), UInt8(k), ntuple(i -> UInt32(i * k), Val(30)), isodd(k),
+                    Int16(-k), ntuple(i -> Int8(i - k), Val(33)), k / 3) for k in 1:n]
+    sa = GC.@preserve m ccall((:ct_sum_f32, libctest), Float32, (Ptr{Float32}, Cint), Ptr{Float32}(pointer(m, n)), 40)
+    GC.@preserve m ccall((:ct_fill_i32, libctest), Cvoid, (Ptr{Int32}, Csize_t, Int32),
+                         Ptr{Int32}(pointer(m, 1) + fieldoffset(CtBigMixed, 3)), 30, Int32(-5))
+    GC.@preserve m ccall((:ct_scale_f64, libctest), Cvoid, (Ptr{Float64}, Csize_t, Float64),
+                         Ptr{Float64}(pointer(m, n) + fieldoffset(CtBigMixed, 7)), 1, 3.0)
+    h = [CtHoldsBig(ntuple(i -> Float32(k * i), Val(65)), Int32(k)) for k in 1:n]
+    sh = GC.@preserve h ccall((:ct_sum_f32, libctest), Float32, (Ptr{Float32}, Cint), Ptr{Float32}(pointer(h, n)), 65)
+    GC.@preserve h ccall((:ct_fill_i32, libctest), Cvoid, (Ptr{Int32}, Csize_t, Int32),
+                         Ptr{Int32}(pointer(h, 1) + fieldoffset(CtHoldsBig, 2)), 1, Int32(42))
+    # (and a `Ref` of such a value: its bytes, through the object's fields)
+    r = Ref(v[3])
+    sr = ccall((:ct_sum_f32, libctest), Float32, (Ref{NTuple{65,Float32}}, Cint), r, 65)
+    ccall((:ct_fill_i32, libctest), Cvoid, (Ref{NTuple{65,Float32}}, Csize_t, Int32), r, 2, Int32(9))
+    return (s, v[2][1], reinterpret(UInt32, v[2][2]), reinterpret(UInt32, v[2][4]), v[2][5], v[3][65], sa,
+            m[1].c[1], m[1].c[30], m[1].b, m[1].d, m[n].g, m[n].e, m[n].f[33], m[n].c[2], sh, h[1].k, h[1].t[65], h[n].k,
+            sr, reinterpret(UInt32, r[][2]), r[][3])
+end
+
 # a host's function given a pointer, in a module linked with the C module: its copy in the C
 # module's memory (which the module exports, for `host.bytes`), on the C stack, restored after
 function ct_host_scale(n::Int)
@@ -810,6 +850,7 @@ end
         @test ccompile(ct_control, (Int,)).cgm.exceptions === :control
         @test crun(ct_control, 4) == (3, 12.0, true)
         @test crun(ct_free_owned, 4) == 10.0
+        @ctest ct_big_elements(3)
         c = WasmCodegen.compile(ct_host_scale, (Int,); config=test_config(import_libraries=["ct_host"], c_linkage=CLinkage(libraries=[libctest])))
         @test only(f for f in c.cgm.mod.funcs if f.imported == ("ct_host", "scale")).params == ValType[I64, I64, F64]
         libs = """(host) => ({ ct_host: { scale: (p, n, x) => {

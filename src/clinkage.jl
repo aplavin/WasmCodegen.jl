@@ -371,7 +371,7 @@ function emit_c_call!(fc::FnCtx, mod::String, name::Symbol, @nospecialize(lib), 
             push!(params, I64); push!(pushes, get(addrs, k, v.leaves[1]))
         elseif a.kind === :indirect
             c = piece!(k)
-            c_store!(fc, c_pointer(fc, c, T), convert_repr(fc, v, T), const_value(fc, 1); owned=frame)
+            c_store_value!(fc, c, 0, convert_repr(fc, v, T); owned=frame)
             push!(params, I64); push!(pushes, c)
         end
     end
@@ -390,7 +390,7 @@ function emit_c_call!(fc::FnCtx, mod::String, name::Symbol, @nospecialize(lib), 
         a = new_local!(fc, I64); emit!(fc.b, :local_set, a)
         CGVal(RT, Inline, LeafVal[a, Inst(:ref_null, cgm.types.jlvalue)])
     elseif rabi.kind === :indirect
-        c_load!(fc, c_pointer(fc, pushes[1]::Int, RT), const_value(fc, 1), RT; frame=copies ? frame : nothing)
+        c_load_value!(fc, pushes[1]::Int, 0, RT; frame=copies ? frame : nothing)
     else
         RT === Cvoid || RT === Nothing ? ghost(Nothing, nothing) : ghost(RT, something(ghost_value(RT)))
     end
@@ -530,11 +530,67 @@ end
 has_pointers(@nospecialize(T)) = is_ptr_type(T) || (isstructtype(T) && any(has_pointers, fieldtypes(T)))
 
 """
-Whether the objects of type `T` are memories of isbits values holding pointers, copied for C
-value by value (`Runtime.CLink.elements_to_c`: a case of `by_type`).
+Whether the objects of type `T` are memories of isbits values that hold pointers, or that are
+stored as references (of more than `MAX_INLINE_LEAVES` leaves, or holding such a value:
+`memory_layout`), copied for C value by value (`Runtime.CLink.elements_to_c`: a case of
+`by_type`).
 """
-c_elements_owner(@nospecialize(T)) =
-    T isa DataType && T <: Memory && isconcretetype(T) && isbitstype(eltype(T)) && has_pointers(eltype(T))
+c_elements_owner(ts::Types, @nospecialize(T)) =
+    T isa DataType && T <: Memory && isconcretetype(T) && isbitstype(eltype(T)) &&
+    (has_pointers(eltype(T)) || memory_layout(ts, eltype(T)).storage isa RefType)
+
+"Whether the leaves of values of the isbits type `T` are its primitive leaves (`bit_leaves`), inline."
+bits_inline(fc::FnCtx, @nospecialize(T)) =
+    (l = layout(fc, T); l.kind === Inline && length(l.leaves) == length(bit_leaves(T)))
+
+"""
+    c_store_value!(fc, a, off, v; owned)
+
+The isbits value `v` at the address in the local `a` plus `off` in the memory of C calls, as
+Julia lays it out (`c_store!`, `owned` its): field by field where its leaves are not its
+primitive leaves (a value of more than `MAX_INLINE_LEAVES` leaves, an object, or one holding
+such a value).
+"""
+function c_store_value!(fc::FnCtx, a::Int, off::Int, v::CGVal; owned)
+    T = v.typ
+    layout(fc, T).kind === Ghost && return
+    if bits_inline(fc, T)
+        c_store!(fc, c_pointer(fc, c_offset_address!(fc, a, off), T), v, const_value(fc, 1); owned)
+        return
+    end
+    for i in 1:fieldcount(T)
+        sizeof(fieldtype(T, i)) == 0 && continue
+        c_store_value!(fc, a, off + Int(fieldoffset(T, i)), get_field(fc, v, i); owned)
+    end
+end
+
+"""
+    c_load_value!(fc, a, off, T; frame, old) -> CGVal
+
+The isbits value of type `T` at the address in the local `a` plus `off` in the memory of C
+calls (`c_load!`, `frame` and `old` its; `c_store_value!`).
+"""
+function c_load_value!(fc::FnCtx, a::Int, off::Int, @nospecialize(T); frame=nothing, old=nothing)
+    layout(fc, T).kind === Ghost && return ghost(T, something(ghost_value(T)))
+    bits_inline(fc, T) &&
+        return c_load!(fc, c_pointer(fc, c_offset_address!(fc, a, off), T), const_value(fc, 1), T; frame, old)
+    vals = CGVal[]
+    for i in 1:fieldcount(T)
+        FT = fieldtype(T, i)
+        push!(vals, sizeof(FT) == 0 ? ghost(FT, something(ghost_value(FT))) :
+                    c_load_value!(fc, a, off + Int(fieldoffset(T, i)), FT; frame,
+                                  old=old === nothing ? nothing : get_field(fc, old, i)))
+    end
+    return emit_new!(fc, T, vals)
+end
+
+# the local `a`, or a local of its address plus `off`
+function c_offset_address!(fc::FnCtx, a::Int, off::Int)
+    off == 0 && return a
+    l = new_local!(fc, I64)
+    emit!(fc.b, :local_get, a); emit!(fc.b, :i64_const, off); emit!(fc.b, :i64_add); emit!(fc.b, :local_set, l)
+    return l
+end
 
 """
 Whether the objects of type `T` are mutable objects (a `Ref` among them) whose fields are isbits
@@ -719,8 +775,8 @@ function emit_clink_primitive!(fc::FnCtx, @nospecialize(name), args::Vector{Any}
         isbitstype(E) || unsupported("a value of type ", E, " in the memory of C calls")
         c = new_local!(fc, I64)
         push_val!(fc, vals[1]); emit!(fc.b, :local_set, c)
-        name === :load_value && return c_load!(fc, c_pointer(fc, c, E), const_value(fc, 1), E; frame=CallFrame(nothing), old=v)
-        c_store!(fc, c_pointer(fc, c, E), v, const_value(fc, 1); owned=CallFrame(nothing))
+        name === :load_value && return c_load_value!(fc, c, 0, E; frame=CallFrame(nothing), old=v)
+        c_store_value!(fc, c, 0, v; owned=CallFrame(nothing))
         return ghost(Nothing, nothing)
     elseif name === :store_fields || name === :load_fields
         # (in a copy of the call's frame: `Runtime.CLink.fields_to_c`, `fields_from_c`)
@@ -733,15 +789,12 @@ function emit_clink_primitive!(fc::FnCtx, @nospecialize(name), args::Vector{Any}
         for i in 1:fieldcount(T)
             FT = fieldtype(T, i)
             sizeof(FT) == 0 && continue
-            a = new_local!(fc, I64)
-            emit!(fc.b, :local_get, c); emit!(fc.b, :i64_const, Int(fieldoffset(T, i))); emit!(fc.b, :i64_add)
-            emit!(fc.b, :local_set, a)
-            p = c_pointer(fc, a, FT)
+            off = Int(fieldoffset(T, i))
             if name === :store_fields
-                c_store!(fc, p, get_field(fc, o, i), const_value(fc, 1); owned=CallFrame(nothing))
+                c_store_value!(fc, c, off, get_field(fc, o, i); owned=CallFrame(nothing))
             else
                 old = get_field(fc, o, i)
-                set_field!(fc, o, i, c_load!(fc, p, const_value(fc, 1), FT; frame=CallFrame(nothing), old))
+                set_field!(fc, o, i, c_load_value!(fc, c, off, FT; frame=CallFrame(nothing), old))
             end
         end
         return ghost(Nothing, nothing)
