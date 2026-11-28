@@ -820,17 +820,22 @@ C owns.
   taken larger and its address rounded up). All is released when the call returns, and when a
   Julia exception leaves it (a `try_table` catching every exception releases it and throws the
   exception on): an error of a copy, or later of a C function's callback.
+- **Frames nest.** The function a call calls may call the module back (a host's function
+  calling an export), whose calls open frames of their own: each call's copies are its frame's,
+  so a nested call copies an object an outer call passes again (the outer call's write-back,
+  after the nested one's, is the last), and ends its frame before the outer call returns.
 - **After a trap** (in a module where nothing catches, a Julia exception is one; or any trap)
   the module unwinds to the host without running any handler: the call's frame (its copies, its
-  blocks of the C heap, its count of the stack's bytes) is left behind. No Julia code runs while
-  a call into C is made, so the next call that opens a frame finds it stale and discards it
-  first: its blocks are freed and none of its copies is reused or written back, so what later
-  calls pass to C and get back is right. Objects a trapped call had already written back (a trap
-  during the write-back) stay partly written back. The C stack pointer is not restored: the
-  module cannot know where the host's own C frames end (it may have called the module from a C
-  function's import), so it stays where the aborted call moved it, the space of that call lost
-  (at most its known space and `stack_limit` bytes) until the host restores it (reading it,
-  `emscripten_stack_get_current`, before calling the module and restoring it after a trap).
+  blocks of the C heap, its count of the stack's bytes) is left open, under the frames of later
+  calls. None of its copies is reused or written back (a call uses its frame's only), so what
+  later calls pass to C and get back is right; its space is not reclaimed. Objects a trapped
+  call had already written back (a trap during the write-back) stay partly written back. The C
+  stack pointer is not restored: the module cannot know where the host's own C frames end (it
+  may have called the module from a C function's import), so it stays where the aborted call
+  moved it, the space of that call lost (at most its known space and `stack_limit` bytes) until
+  the host restores it (reading it, `emscripten_stack_get_current`, before calling the module
+  and restoring it after a trap). A call that returns to find frames it did not open still open
+  (a call it made back into the module trapped, and the host went on) throws an error.
 - **Measured** (`test/clinkage/benchmark.jl`, Node.js 24, aarch64 macOS; wasm time / native
   time): a scalar C call in a loop 1.1-1.3×; a call passing two small structs by value (ImVec2)
   2.1×; a call whose pointer argument may point into a Julia object but is a C address at run

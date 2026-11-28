@@ -124,6 +124,10 @@ const NOT_ADDRESSABLE = string(
     "references or of elements holding references, a mutable object with fields that are not ",
     "isbits: references, unions) passed to a C function: C cannot be given a copy of it")
 const REALLOC_OWNED = "Libc.realloc of a pointer into a Julia object, not a block of the C module's heap"
+const FRAME_ORDER = string(
+    "the frame of a call into C is not the innermost one when the call ends (a call it made back ",
+    "into the module trapped, leaving its frame, and the host returned to it): its copies cannot ",
+    "be written back")
 
 @noinline throw_owned_store() = c_error(OWNED_STORE)
 @noinline throw_not_addressable() = c_error(NOT_ADDRESSABLE)
@@ -178,38 +182,24 @@ const FRAMES = Frame[]
 The beginning of a call that makes copies (or needs space): its frame, which `close_frame` (when
 the call returns) or `release_frame` (when a Julia exception leaves it) ends.
 
-No Julia code runs while a call into C is being made (C does not call back into Julia), so a
-frame open now was left by a call that trapped: a trap (a Julia exception where nothing
-catches, or any trap) unwinds through the module without running its handlers, to the host,
-which may call the module again. Its state is discarded (`discard!`) before the frame opens, so
-that no copy of it is reused or written back.
+Frames nest: the function called may call the module back (a host's function calling an
+export), whose calls open frames of their own, each with its own copies, ended before the
+outer call returns. A call that trapped (a Julia exception where nothing catches, or any trap:
+it unwinds through the module without running its handlers) leaves its frame open, its
+copies never reused or written back (the copies a call uses are its frame's) and its space
+not reclaimed: its blocks of the C heap, its bytes of the stack, and the stack pointer where
+it moved it.
 """
 @noinline function open_frame()
-    isempty(FRAMES) || discard!()
     push!(FRAMES, Frame(stack_save(), length(COPIES), length(BLOCKS), STACK_USED[]))
     return length(FRAMES)
 end
 
-"""
-    discard!()
+# the first copy of the innermost frame, the frame of the call being made
+first_copy() = FRAMES[end].ncopies + 1
 
-The state the calls that trapped left: their copies dropped, their blocks of the C heap freed,
-their bytes of the C stack no longer counted. The C stack pointer is left where they moved it:
-the module cannot know where the host's own C frames, if any, end (it may have called the
-module from a C function's import), and restoring it is the host's (it may read it before
-calling the module, `stack_save`, and restore it after a trap). Their space on the stack is
-lost until then, the space of one call: at most its arguments by value and `stack_limit()`.
-"""
-@noinline function discard!()
-    for b in BLOCKS
-        free(b)
-    end
-    empty!(BLOCKS)
-    empty!(COPIES)
-    empty!(FRAMES)
-    STACK_USED[] = 0
-    return nothing
-end
+# check that `frame` is the innermost frame, the frame of the call ending
+check_frame(frame::Int) = (frame == length(FRAMES) || c_error(FRAME_ORDER); nothing)
 
 """
     close_frame(frame)
@@ -220,6 +210,7 @@ none any longer: C may have moved it) points into it, the pointers among the cop
 changed mapped back (`from_c`) while all copies are alive; then the frame released.
 """
 function close_frame(frame::Int)
+    check_frame(frame)
     for k in (@inbounds FRAMES[frame]).ncopies+1:length(COPIES)
         r = @inbounds COPIES[k]
         r.writeback || continue
@@ -242,6 +233,7 @@ The end of the call `frame` began (it returned or threw): its copies dropped, it
 the C heap freed, the C stack pointer restored.
 """
 function release_frame(frame::Int)
+    check_frame(frame)
     f = @inbounds FRAMES[frame]
     for k in f.nblocks+1:length(BLOCKS)
         free(@inbounds BLOCKS[k])
@@ -281,9 +273,9 @@ align_up(a::UInt64, align::Int) = (a + UInt64(align - 1)) & ~UInt64(align - 1)
 
 ## pointers into Julia objects, passed to C
 
-# the copy of the call whose owner is `o`, or 0
+# the copy of the call being made whose owner is `o`, or 0
 function find_copy(@nospecialize(o))
-    for k in length(COPIES):-1:1
+    for k in length(COPIES):-1:first_copy()
         (@inbounds COPIES[k]).owner === o && return k
     end
     return 0
@@ -332,12 +324,13 @@ are dropped.
 """
 function from_c(a::UInt64)
     a == 0 && return Ptr{Cvoid}(a)
-    for k in length(COPIES):-1:1
+    k0 = first_copy()
+    for k in length(COPIES):-1:k0
         r = @inbounds COPIES[k]
         a - r.c < UInt64(r.n) && return r.base + (a - r.c)
     end
     # (past the end: of the object whose copy ends there, an empty one included)
-    for k in length(COPIES):-1:1
+    for k in length(COPIES):-1:k0
         r = @inbounds COPIES[k]
         a == r.c + UInt64(r.n) && return r.base + (a - r.c)
     end
