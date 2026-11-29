@@ -10,7 +10,7 @@ Parsers = "69de0a69-1ddd-5017-9359-2bf0b02dc9f0"
 WasmBuilder = "c3e9a8f2-6b1d-4f7a-8e25-1a9d3b7c4e60"
 
 [sources]
-WasmBuilder = {path = "../WasmBuilder"}
+WasmBuilder = {rev = "1f60e01ad8cc9e753686c3ae2b4bdd16d5834d88", url = "https://github.com/aplavin/WasmBuilder.jl"}
 
 [compat]
 Binaryen_jll = "0.130.0"
