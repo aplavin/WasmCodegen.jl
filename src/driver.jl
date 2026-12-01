@@ -236,12 +236,23 @@ function emit_module(w::ClosedWorld, mis::Vector{Core.MethodInstance}, entries::
         t = time_ns()
         # (memory64 for the memory of C calls, `c_memory!`)
         memory64 = cgm.mod.memory !== nothing && cgm.mod.memory.index64
-        bytes = wasm_opt(bytes, memory64 ? `$(config.optimize) --enable-memory64` : config.optimize)
+        options = `$(no_inline_options(cgm)) $(config.optimize)`
+        bytes = wasm_opt(bytes, memory64 ? `$options --enable-memory64` : options)
         config.progress && progress(config, "optimize", t, length(bytes), " bytes after wasm-opt ",
                                     join(config.optimize.exec, ' '))
     end
     return Compilation(bytes, w, cgm)
 end
+
+"""
+Binaryen's options keeping the functions of methods declared `@noinline` out of their callers,
+as natively (Binaryen otherwise inlines, among others, every function with one caller): a
+`--no-inline=NAME` per function, before the optimization passes. A pattern without a wildcard
+`*` matches its name only, and names of method instances' functions have none (`function_name`).
+"""
+no_inline_options(cgm::CGModule) =
+    ["--no-inline=" * info.func.name for info in values(cgm.funcs)
+     if info.mi.def isa Method && CC.is_declared_noinline(info.mi.def)]
 
 # with `config.progress`, a line on stderr: the phase, what it did, the time since `t` (`time_ns()`)
 function progress(config::Config, phase::String, t::UInt64, what...; note::String="")

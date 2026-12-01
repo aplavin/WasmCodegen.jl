@@ -127,7 +127,8 @@ Base.@kwdef struct Config
     host::Symbol = :js
     "Binaryen's `wasm-opt` options the module is optimized with (`nothing`: not optimized).
     The code generator emits simple code (a local per value) and leaves allocating locals,
-    putting values on the operand stack and the rest to it."
+    putting values on the operand stack and the rest to it. The functions of methods declared
+    `@noinline` are not inlined by it either."
     optimize::Union{Nothing,Cmd} = `-O3`
     "Whether `muladd` of SIMD vectors (`SIMD128.muladd`) is relaxed SIMD's `relaxed_madd`, fused where
     the engine's hardware has FMA (as `Base.muladd` may be natively, so results vary by machine);
