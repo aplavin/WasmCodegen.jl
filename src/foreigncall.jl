@@ -3,31 +3,42 @@
 # unsupported; calls into C libraries need runtime functions, host imports or a C module
 # linked with the module (`clinkage.jl`).
 
-function foreigncall_name(@nospecialize(x))
+# the name of a foreign call (`x` its first argument in the IR), its constants read in the
+# program's world `world`
+function foreigncall_name(@nospecialize(x), world::UInt)
     x isa QuoteNode && (x = x.value)
     x isa Symbol && return x
     x isa Tuple && return x[1] isa Symbol ? x[1] : nothing
     # a constant naming the function (`Base.memhash` in Julia 1.12)
-    x isa GlobalRef && isconst(x.mod, x.name) && return foreigncall_name(getglobal(x.mod, x.name))
+    if x isa GlobalRef
+        c = const_global(world, x.mod, x.name)
+        return c === nothing ? nothing : foreigncall_name(something(c), world)
+    end
     if x isa Expr && x.head === :call && length(x.args) >= 2
-        return foreigncall_name(x.args[2])
+        return foreigncall_name(x.args[2], world)
     elseif x isa Expr && x.head === :tuple && !isempty(x.args)
         # (name, library) (Julia 1.13)
-        return foreigncall_name(x.args[1])
+        return foreigncall_name(x.args[1], world)
     end
     return nothing
 end
 
 # the library of a foreign call `ccall((name, library), ...)` given as a constant string, in
-# the forms `foreigncall_name` accepts
-function foreigncall_library(@nospecialize(x))
+# the forms `foreigncall_name` accepts, its constants read in the program's world `world`
+function foreigncall_library(@nospecialize(x), world::UInt)
     x isa QuoteNode && (x = x.value)
     x isa Tuple && return length(x) == 2 && x[2] isa String ? x[2] : nothing
-    x isa GlobalRef && isconst(x.mod, x.name) && return foreigncall_library(getglobal(x.mod, x.name))
+    if x isa GlobalRef
+        c = const_global(world, x.mod, x.name)
+        return c === nothing ? nothing : foreigncall_library(something(c), world)
+    end
     lib = foreigncall_library_expr(x)
     lib isa QuoteNode && (lib = lib.value)
     # (a constant naming it: `Base.PCRE.PCRE_LIB`)
-    lib isa GlobalRef && isconst(lib.mod, lib.name) && (lib = getglobal(lib.mod, lib.name))
+    if lib isa GlobalRef
+        c = const_global(world, lib.mod, lib.name)
+        c === nothing || (lib = something(c))
+    end
     return lib isa String ? lib : nothing
 end
 
@@ -131,10 +142,10 @@ function check_foreign_functions(config::Config)
 end
 
 function emit_foreigncall!(fc::FnCtx, ex::Expr, @nospecialize(typ))
-    name = foreigncall_name(ex.args[1])
+    name = foreigncall_name(ex.args[1], fc.cgm.world.world)
     nargs = length(ex.args[3]::Core.SimpleVector)
     args = Any[operand(fc, a) for a in ex.args[6:5+nargs]]
-    lib = foreigncall_library(ex.args[1])
+    lib = foreigncall_library(ex.args[1], fc.cgm.world.world)
     # (a function the program implements, before the host's of a library it declares)
     if lib == SIMD128.LIBRARY && name isa Symbol && startswith(String(name), "wasm_simd_")
         return emit_simd!(fc, String(name)[11:end], args, typ)   # SIMD128 (simd128.jl)

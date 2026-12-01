@@ -9,6 +9,11 @@ implib_both(x::Int32) = implib_add(x, Int64(1)) + ccall((:twice, "implib_other")
 implib_float(x::Float64) = ccall((:half, "implib_test"), Float64, (Float64,), x)
 implib_i128(x::Int128) = ccall((:wide, "implib_test"), Cvoid, (Int128,), x)
 implib_any(x) = ccall((:any, "implib_test"), Cvoid, (Any,), x)
+# the library and the name as constants of the program (defined after WasmCodegen is loaded)
+const IMPLIB_LIB = "implib_test"
+const IMPLIB_NAME = :add
+implib_const_lib(x::Int32, y::Int64) = ccall((:add, IMPLIB_LIB), Int64, (Int32, Int64), x, y)
+implib_const_name(x::Int32, y::Int64) = ccall((IMPLIB_NAME, IMPLIB_LIB), Int64, (Int32, Int64), x, y)
 # an import reached only through a case of the runtime: the `showerror` of an exception of the
 # program's, which the host's error text calls by the exception's type
 struct ImplibError <: Exception end
@@ -449,6 +454,12 @@ end
     @test import_list(add) == [("implib_test", "add", ValType[I32, I64], ValType[I64])]
     lib = "{ implib_test: { add: (x, y) => { log.push(`add \${x} \${y}`); return BigInt(x) + y; } } }"
     @test run_import_libraries(add, "implib_add", lib, Int32(40), Int64(2)) == ("42", ["add 40 2"])
+    # (the library and the name as constants of the program's)
+    for f in (implib_const_lib, implib_const_name)
+        c = WasmCodegen.compile(f, (Int32, Int64); config = wasi(import_libraries = ["implib_test"]))
+        @test import_list(c) == [("implib_test", "add", ValType[I32, I64], ValType[I64])]
+        @test run_import_libraries(c, string(f), lib, Int32(40), Int64(2)) == ("42", ["add 40 2"])
+    end
     # no result (Cvoid), an unsigned argument
     note = WasmCodegen.compile(implib_note, (UInt32,); config = wasi(import_libraries = ["implib_test"]))
     @test import_list(note) == [("implib_test", "note", ValType[I32], ValType[])]

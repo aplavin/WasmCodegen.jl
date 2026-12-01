@@ -4,6 +4,12 @@ struct CodedError <: Exception
     code::Int
 end
 
+# an uncaught throw through a constant of the program's (defined after WasmCodegen is loaded):
+# its exception, never observed, is not built
+const THROW_ALIAS = Core.throw
+throw_direct(x::Int) = x > 0 ? x : Core.throw(CodedError(length(string("negative: ", x))))
+throw_alias(x::Int) = x > 0 ? x : THROW_ALIAS(CodedError(length(string("negative: ", x))))
+
 function catch_div(a::Int, b::Int)
     try
         return div(a, b)
@@ -459,4 +465,7 @@ end
     # what a program needs of exceptions decides how they are compiled
     @test wcompile(catch_div, (Int, Int)).cgm.exceptions === :control
     @test wcompile(catch_message, (Int,)).cgm.exceptions === :values
+    # (a throw through a constant of the program's as a throw)
+    @wtest throw_alias(1)
+    @test length(wcompile(throw_alias, (Int,)).cgm.mod.funcs) == length(wcompile(throw_direct, (Int,)).cgm.mod.funcs) == 2
 end

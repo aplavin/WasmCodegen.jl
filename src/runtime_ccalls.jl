@@ -182,7 +182,7 @@ function exact_type(fc::FnCtx, @nospecialize(a), x::CGVal)
     T isa DataType && isconcretetype(T) && return T
     a isa Core.SSAValue || return nothing
     st = defining_stmt(fc.sci.entry, a.id)
-    (st isa Expr && st.head === :foreigncall && foreigncall_name(st.args[1]) === :jl_new_struct_uninit) ||
+    (st isa Expr && st.head === :foreigncall && foreigncall_name(st.args[1], fc.cgm.world.world) === :jl_new_struct_uninit) ||
         return nothing
     c = operand(fc, st.args[6])
     (c isa CGVal && isconstant(c) && constant_value(c) isa DataType) || return nothing

@@ -29,7 +29,7 @@ function exception_mode(w::ClosedWorld)
                 mode = :control
             elseif stmt isa Expr && (stmt.head === :the_exception ||
                                      (stmt.head === :foreigncall &&
-                                      foreigncall_name(stmt.args[1]) === :jl_current_exception))
+                                      foreigncall_name(stmt.args[1], w.world) === :jl_current_exception))
                 return :values
             end
         end

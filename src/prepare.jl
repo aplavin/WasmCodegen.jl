@@ -47,7 +47,7 @@ function strip_exception_handling!(ir::CC.IRCode)
 end
 
 """
-    trap_throws!(ir) -> IRCode
+    trap_throws!(ir, world) -> IRCode
 
 Where the exception a `throw` throws is never observed (nothing catches, or nothing reads
 what it catches), `throw(x)` becomes `throw(nothing)`, and the computations of values used
@@ -57,9 +57,10 @@ when they are Base's own construction of an exception or its message (`print_to_
 of the arguments of an error: effects on the buffer it allocates, which inference cannot
 prove effect-free). Error paths then do not compile the code that formats error messages.
 Calls of the program's functions stay even when they build exceptions, and calls of
-functions that never return: their effects before they throw still happen.
+functions that never return: their effects before they throw still happen. Constants (the
+functions called) are read in the program's world `world`.
 """
-function trap_throws!(ir::CC.IRCode)
+function trap_throws!(ir::CC.IRCode, world::UInt)
     stmts = ir.stmts
     n = length(stmts)
     nuses = zeros(Int, n)
@@ -79,7 +80,7 @@ function trap_throws!(ir::CC.IRCode)
     end
     for idx in 1:n
         stmt = stmts[idx][:stmt]
-        stmt isa Expr && is_throw_call(stmt) && length(stmt.args) >= 2 || continue
+        stmt isa Expr && is_throw_call(stmt, world) && length(stmt.args) >= 2 || continue
         length(stmt.args) == 2 && stmt.args[2] === nothing && continue
         release!(stmt)
         stmts[idx][:stmt] = Expr(:call, GlobalRef(Core, :throw), nothing)
@@ -90,8 +91,8 @@ function trap_throws!(ir::CC.IRCode)
         stmt isa Expr && stmt.head in (:call, :invoke, :new, :foreigncall, :splatnew) || continue
         flag = stmts[id][:flag]
         nothrow = (flag & CC.IR_FLAG_NOTHROW) != 0
-        removable = (nothrow && ((flag & CC.IR_FLAG_EFFECT_FREE) != 0 || is_pure_builtin_call(stmt))) ||
-                    stmt.head === :new || stmt.head === :splatnew || is_pure_foreigncall(stmt) ||
+        removable = (nothrow && ((flag & CC.IR_FLAG_EFFECT_FREE) != 0 || is_pure_builtin_call(stmt, world))) ||
+                    stmt.head === :new || stmt.head === :splatnew || is_pure_foreigncall(stmt, world) ||
                     is_base_message(stmt, stmts[id][:type])
         removable || continue
         release!(stmt)
@@ -112,15 +113,21 @@ function is_base_message(stmt::Expr, @nospecialize(typ))
     return root === Base || root === Core
 end
 
+# the function `f` of a call: a constant global's value in the program's world `world`
+function callee(@nospecialize(f), world::UInt)
+    f isa GlobalRef || return f
+    c = const_global(world, f.mod, f.name)
+    return c === nothing ? f : something(c)
+end
+
 # builtins without effects on existing objects (they may allocate)
 const PURE_BUILTINS = Any[Core.tuple, Core.getfield, Core._apply_iterate, Core.typeof,
                           Core.isa, Core.:(===), Core.memorynew, Core.memoryrefnew,
                           Core.memoryrefget, Core.nfields, Core.svec, Core.apply_type]
 
-function is_pure_builtin_call(stmt::Expr)
+function is_pure_builtin_call(stmt::Expr, world::UInt)
     stmt.head === :call || return false
-    f = stmt.args[1]
-    f isa GlobalRef && isdefined(f.mod, f.name) && isconst(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+    f = callee(stmt.args[1], world)
     return f isa Core.IntrinsicFunction || any(b -> f === b, PURE_BUILTINS)
 end
 
@@ -128,25 +135,25 @@ const PURE_FOREIGNCALLS = (:jl_get_world_counter, :jl_get_tls_world_age, :jl_all
                            :jl_string_to_genericmemory, :jl_genericmemory_to_string,
                            :jl_symbol_name, :jl_cstr_to_string, :jl_pchar_to_string)
 
-is_pure_foreigncall(stmt::Expr) =
-    stmt.head === :foreigncall && foreigncall_name(stmt.args[1]) in PURE_FOREIGNCALLS
+is_pure_foreigncall(stmt::Expr, world::UInt) =
+    stmt.head === :foreigncall && foreigncall_name(stmt.args[1], world) in PURE_FOREIGNCALLS
 
-function is_throw_call(stmt::Expr)
+function is_throw_call(stmt::Expr, world::UInt)
     stmt.head === :call || return false
-    f = stmt.args[1]
-    f isa GlobalRef && isdefined(f.mod, f.name) && isconst(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+    f = callee(stmt.args[1], world)
     return f === Core.throw || f === Core.throw_methoderror
 end
 
 """
-    drop_unused!(ir) -> IRCode
+    drop_unused!(ir, world) -> IRCode
 
 Remove statements whose results are unused and that the optimizer could have removed (no
 effects, no throwing, terminating), and type computations without effects (`apply_type`,
 `typejoin`, ...) that it keeps because they may throw. (Natively they run, and do not
-throw; here types cannot be built at run time.)
+throw; here types cannot be built at run time.) Constants (the functions called) are read in
+the program's world `world`.
 """
-function drop_unused!(ir::CC.IRCode)
+function drop_unused!(ir::CC.IRCode, world::UInt)
     stmts = ir.stmts
     n = length(stmts)
     nuses = zeros(Int, n)
@@ -164,7 +171,7 @@ function drop_unused!(ir::CC.IRCode)
         stmts[id][:type] === Union{} && continue
         flag = stmts[id][:flag]
         droppable = (flag & CC.IR_FLAGS_REMOVABLE) == CC.IR_FLAGS_REMOVABLE ||
-                    is_type_computation(stmt, flag)
+                    is_type_computation(stmt, flag, world)
         droppable || continue
         for ur in CC.userefs(stmt)
             v = ur[]
@@ -185,15 +192,13 @@ const TYPE_FUNCTIONS = Any[Base.typejoin, Base.typeintersect, Base.promote_type,
 
 # a builtin computing a type, or a call of a type function (methods of which may be the
 # program's, so only without effects)
-function is_type_computation(stmt::Expr, flag)
+function is_type_computation(stmt::Expr, flag, world::UInt)
     if stmt.head === :call
-        f = stmt.args[1]
-        f isa GlobalRef && isdefined(f.mod, f.name) && isconst(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+        f = callee(stmt.args[1], world)
         return f === Core.apply_type || f === Core._typevar || f === Core.typeof
     elseif stmt.head === :invoke
         (flag & CC.IR_FLAG_EFFECT_FREE) != 0 || return false
-        f = stmt.args[2]
-        f isa GlobalRef && isdefined(f.mod, f.name) && isconst(f.mod, f.name) && (f = getglobal(f.mod, f.name))
+        f = callee(stmt.args[2], world)
         return any(g -> f === g, TYPE_FUNCTIONS)
     end
     return false
@@ -209,7 +214,7 @@ function prepare_ir(w::ClosedWorld, mi::Core.MethodInstance, exceptions::Symbol=
     # (where nothing catches, handlers are dropped; where nothing reads what is caught, the
     # exceptions are not built: see `exceptions.jl`)
     exceptions === :none && (ir = strip_exception_handling!(ir))
-    exceptions === :values || (ir = trap_throws!(ir))
-    ir = drop_unused!(ir)
+    exceptions === :values || (ir = trap_throws!(ir, w.world))
+    ir = drop_unused!(ir, w.world)
     return ir
 end

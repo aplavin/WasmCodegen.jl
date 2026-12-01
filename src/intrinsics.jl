@@ -603,7 +603,7 @@ its value as the module has it (in an object of the image, `C_GLOBALS`): no fina
 pending (`jl_gc_have_pending_finalizers`), one thread (`jl_n_threads`, ...).
 """
 function emit_cglobal!(fc::FnCtx, name::CGVal, @nospecialize(P))
-    s = isconstant(name) ? foreigncall_name(constant_value(name)) : nothing
+    s = isconstant(name) ? foreigncall_name(constant_value(name), fc.cgm.world.world) : nothing
     s isa Symbol && haskey(C_GLOBALS, s) ||
         unsupported("the global variable ", something(s, name.typ), " of the C runtime", foreigncall_hint(s))
     return object_ptr!(fc, const_value(fc, C_GLOBALS[s]), P)
