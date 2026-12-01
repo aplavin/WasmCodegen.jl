@@ -66,6 +66,20 @@ intrinsic look effect-free, and it was deleted). What overlays would do is done 
 - **juliac's trim patches** (`src/trim/juliac-*.jl`, from JuliaC.jl): the method
   redefinitions juliac applies in its build process (`invokelatest` as a direct call, no
   logger lookups, trim-friendly `show(::Type)`, raised `max_args`, ...);
+- **the host layer** (`src/trim/host-*.jl`, `HOST_LAYERS`): what a module's host changes of
+  Base, applied by each compilation for its host over the session's patches (transient or
+  resident) and removed when it ends, so that a session's key is its patches alone and
+  compilations for different hosts share it; the process keeps its own values (a resident
+  installation defines no method except the host layer, which each compile sets for its
+  host). A JavaScript host reports Julia's convention for JavaScript VMs, as Julia's
+  Emscripten build does: `Sys.KERNEL` is `:Emscripten` (`Sys.isjsvm()` and `Sys.isunix()`
+  true, the other predicates false, defined of the kernel as `sysinfo.jl` defines them),
+  `Sys.ARCH` `:wasm64` and `Sys.MACHINE` `"wasm64-unknown-emscripten"` (`emcc -m64
+  -dumpmachine`), `Sys.WORD_SIZE` 64; `Sys.CPU_THREADS` is the host's
+  `navigator.hardwareConcurrency`, read when the module starts (`julia.cpu_threads`,
+  `HOST_GLOBAL_INITS`), as Julia sets it when it starts to the system's logical processors.
+  WASI reports the build machine's values. Choices made when Base was built or a package
+  loaded (`@static if Sys.isapple()`) are the build machine's for both;
 - **the pseudo-runtime's patches** (`src/trim/wasm-*.jl`): Base and Core methods
   redefined for what Wasm has no C runtime for, written over runtime primitives. IO:
   Core's standard streams write through `Runtime.IO.write_byte` instead of libuv.
@@ -620,7 +634,8 @@ native code does.
   (IO for `Core.stdout`/`Core.stderr`).
 - **The host** (`Config(host = ...)`), as other languages compiling to Wasm have both a
   JavaScript and a WASI target (Go's `js` and `wasip1`, Kotlin's `wasmJs` and `wasmWasi`):
-  - `:js`: imports of the module `julia` (`write_byte`, `entropy`, `hrtime`, `clock_now`), which
+  - `:js`: imports of the module `julia` (`write_byte`, `entropy`, `hrtime`, `clock_now`,
+    `cpu_threads`), which
     `js/julia.mjs` provides (`WasmCodegen.JS_HOST`): it buffers output bytes per
     descriptor and decodes them as UTF-8. `flush_output` compiles to nothing.
   - `:wasi`: WASI preview 1 (`fd_write`, `random_get`, `clock_time_get` of the monotonic

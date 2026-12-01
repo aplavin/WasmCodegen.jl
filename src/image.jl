@@ -805,6 +805,12 @@ function global_var!(img::Image, ref::GlobalRef)
     def = defined ? nothing :
           add_global!(img.cgm.mod, string("jl_global_", ref.mod, "_", ref.name, "_defined"),
                       I32, true, Inst[Inst(:i32_const, 0)])
+    # (a variable the host gives when the module starts)
+    init = get(get(HOST_GLOBAL_INITS, img.cgm.config.host, Dict()), key, nothing)
+    if init !== nothing
+        length(gs) == 1 || error("WasmCodegen: the host's value of ", ref, " is not one leaf")
+        push!(img.late, Inst(:call, host_func!(img.cgm, init)), Inst(:global_set, gs[1]))
+    end
     img.vars[key] = (T, gs, def)
     return (T, gs, def)
 end

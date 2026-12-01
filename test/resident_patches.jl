@@ -1,5 +1,6 @@
 # `install_trim_patches!`: the patches installed once, for the process's life. A compilation
-# after it defines no method, and compiles the module a session of its own compiles; the
+# after it defines no method but its host's layer (of `Base.Sys`, removed when it ends), and
+# compiles the module a session of its own compiles; the
 # process itself keeps Base's printing, package loading and `invokelatest`. (In a worker of its
 # own: the installation is not undone.)
 
@@ -23,6 +24,7 @@ shade_invoked(n::Int) = digest(sprint((io, s) -> invoke(show, Tuple{IO,Shade}, i
 Base.show(io::IO, t::Tone) = (print(io, t === high ? "high" : "low"); 17)
 tone_returned(n::Int) = show(IOBuffer(), n == 1 ? high : low)
 latest_target(x::Int) = 2x + 1
+sys_kernel(n::Int) = n > 0 && Sys.isjsvm() && !Sys.isapple() ? (Sys.KERNEL === :Emscripten ? 1 : 2) : 3
 kw_target(x::Int; k::Int=0) = 10x + k
 latest_called(n::Int) = Base.@invokelatest(latest_target(n)) + Base.invokelatest(latest_target, n)
 latest_splat(n::Int) = Base.invokelatest(latest_target, ntuple(_ -> n, Val(1))...)
@@ -119,8 +121,12 @@ end
     native = natively()
     # each in a session of its own
     stock = [compiled(f) for (f, _, _) in programs]
-    # the methods defined since world `w`
-    defined_since(w) = (ms = Method[]; Base.visit(m -> m.primary_world > w && push!(ms, m), Core.methodtable); ms)
+    # the methods defined since world `w` (but the host layer's, of `Base.Sys`, which each
+    # compilation defines for its host: see `sys_values`)
+    defined_since(w) = (ms = Method[]; Base.visit(m -> m.primary_world > w && m.module !== Base.Sys && push!(ms, m),
+                                                  Core.methodtable); ms)
+    sys_values() = (Sys.KERNEL, Sys.ARCH, Sys.MACHINE, Sys.isapple(), Sys.isjsvm(), Sys.isunix())
+    native_sys = sys_values()
 
     w0 = Base.get_world_counter()
     @test WasmCodegen.install_trim_patches!() === nothing
@@ -169,6 +175,15 @@ end
         found = Core.Compiler.findall(sig, WasmCodegen.WasmMethodTable(w))
         @test isempty(Base._methods_by_ftype(sig, -1, w)) && found !== nothing && isempty(found.matches)
         @test (try show(R.HueSink(), R.red); 1 catch e; e isa MethodError ? 2 : 3 end) == 2
+    end
+
+    @testset "each compilation's host layer" begin
+        # (alternating hosts: the module's `Sys` of its host, the process's its own after each)
+        for host in (:js, :wasi, :js)
+            c = WasmCodegen.compile(R.sys_kernel, (Int,); config=WasmCodegen.Config(; host, trim=:unsafe))
+            @test Base.invokelatest(sys_values) == native_sys
+            @test wasm_run(c, "sys_kernel", 1; rettype=Int) == (host === :js ? 1 : 3)
+        end
     end
 
     @testset "the process keeps Base's behavior" begin

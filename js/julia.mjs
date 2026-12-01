@@ -133,6 +133,8 @@ export function createHost({ write, args = [], env = {}, imports = {} } = {}) {
       return BigInt.asIntN(64, w[0]);
     },
     hrtime: monotonicNs,
+    // the logical processors (`Sys.CPU_THREADS`), as pages, workers and Node (21 on) tell
+    cpu_threads: () => BigInt(navigator.hardwareConcurrency),
     // seconds since the Unix epoch, to the microsecond (as gettimeofday's)
     clock_now: () => {
       const t = realtimeNs();

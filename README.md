@@ -62,13 +62,17 @@ two interfaces, `Config(host = ...)`:
   [`js/julia.mjs`](js/julia.mjs) provides (its `instantiate`, or `createHost` for the
   imports alone). `WasmCodegen.JS_HOST` is its path, to copy next to a module. ENV in a JS
   host: a program started with no environment variables (`setenv` and `unsetenv` change
-  the module's own; the host's environment is WASI's, below).
+  the module's own; the host's environment is WASI's, below). `Base.Sys` in a JS host:
+  Julia's convention for JavaScript VMs (`Sys.KERNEL === :Emscripten`, `Sys.isjsvm()`,
+  `Sys.ARCH === :wasm64`), `Sys.CPU_THREADS` the host's `navigator.hardwareConcurrency`.
 - `:wasi`: [WASI preview 1](https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md)
   (`fd_write`, `random_get`, `clock_time_get`), for WASI runtimes, as other languages
   compiling to Wasm do (Go's `wasip1`, Kotlin's `wasmWasi`). The module exports its
   `memory` (a page, for the data of WASI calls) and runs its initialization from
   `_initialize`, as a WASI reactor; `js/julia.mjs` runs these too, where JavaScript has
-  no WASI (browsers, Cloudflare Workers), without a filesystem. In Node, with `node:wasi`:
+  no WASI (browsers, Cloudflare Workers), without a filesystem. Its `Base.Sys` is the build
+  machine's (as are, for both hosts, choices Base and packages made when they were loaded,
+  `@static if Sys.isapple()`). In Node, with `node:wasi`:
 
 ```js
 import { WASI } from 'node:wasi';

@@ -31,6 +31,49 @@ const TASK_PATCHES = [joinpath(@__DIR__, "trim", "wasm-tasks.jl")]
 # the constants the patches rebind (methods are restored by deleting their replacements)
 const PATCHED_CONSTS = [(Base, :invokelatest)]
 
+# The host layers: what a module's host changes of Base, as patch files over the session's
+# (transient or resident), applied by each compilation for its host and removed when it ends
+# (`with_host_layer`), so that the session's key is its patches alone and compilations for
+# different hosts share it; and the constants each rebinds. The JavaScript host's: the
+# convention of Julia for JavaScript VMs (`trim/host-js.jl`). WASI's: none, the build machine's.
+const HOST_LAYERS = Dict(:js => [joinpath(@__DIR__, "trim", "host-js.jl")])
+const HOST_LAYER_CONSTS = Dict(:js => [(Base, :MACHINE), (Base.Sys, :ARCH), (Base.Sys, :KERNEL), (Base.Sys, :MACHINE)])
+
+"""
+    with_host_layer(f, host)
+
+`f()` with the host layer of `host` (`HOST_LAYERS`) defined in a new world, removed afterwards
+(its methods deleted, which restores those they replaced, and its constants rebound to their
+values before): the program is inferred with it, the process keeps its own values.
+"""
+function with_host_layer(f, host::Symbol)
+    files = get(HOST_LAYERS, host, String[])
+    isempty(files) && return f()
+    w0 = Base.get_world_counter()
+    consts = [(m, s, latest_global(m, s)) for (m, s) in HOST_LAYER_CONSTS[host]]
+    sandbox = Module(:WasmCodegenHostLayer)
+    w1 = w0
+    try
+        try
+            for file in files
+                Base.include(sandbox, file)
+            end
+        finally
+            w1 = Base.get_world_counter()
+        end
+        return f()
+    finally
+        added = Method[]
+        Base.visit(Core.methodtable) do m
+            w0 < m.primary_world <= w1 && push!(added, m)
+        end
+        foreach(Base.delete_method, added)
+        for (m, s, v) in consts
+            latest_global(m, s) === v || Core.eval(m, :(const $s = $(QuoteNode(v))))
+        end
+    end
+end
+
 """
 The world the compiler runs in: the world when WasmCodegen was loaded. The compiler's
 own (native) code is compiled for that world and stays valid there whatever is defined
@@ -133,7 +176,7 @@ function with_trim_patches(f; patches=TRIM_PATCHES, bindings=Pair{Symbol,Any}[])
         foreach(Base.delete_method, added)
         # (the binding as of now: this code runs in the world before the patches)
         for (m, s, v) in consts
-            latest_global(m, s) === v || Core.eval(m, :(const $s = $v))
+            latest_global(m, s) === v || Core.eval(m, :(const $s = $(QuoteNode(v))))
         end
     end
 end
@@ -246,7 +289,8 @@ same_session(session, key) =
     install_trim_patches!(; patches=TRIM_PATCHES, bindings=[])
 
 Define the patches once, for the life of the process: `compile` and `with_trim_patches` (with
-the same patches and bindings) then share this session, and define or delete no method. For
+the same patches and bindings) then share this session, and define or delete no method except
+the host layer, which each compilation sets for its host (`HOST_LAYERS`, removed when it ends). For
 a process that compiles one program after another while its packages stay loaded (a compile
 server), or a system image (called from its precompile script, before the workload): a session
 per compilation deletes the patches when it ends, which invalidates the native code of

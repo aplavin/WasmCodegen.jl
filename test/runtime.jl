@@ -203,7 +203,17 @@ rt_typeintersect(x::Int) = (typeintersect(x > 0 ? Vector{Int} : Vector, Abstract
     @testset "rt_libc_rand" begin @wtest rt_libc_rand(0xffffffffffffffff) end
     @testset "rt_rand_seeded" begin @wtest rt_rand_seeded(1) end
     @testset "rt_gc" begin @wtest rt_gc(7) end
-    @testset "rt_sys" begin @wtest rt_sys(1) end
+    @testset "rt_sys" begin
+        # (of a JavaScript host, its own: Julia's convention for JavaScript VMs, see sysinfo.jl;
+        # of WASI, the build machine's)
+        if TEST_HOST === :js
+            hc = parse(Int, read(`$(node_cmd()) -e "console.log(navigator.hardwareConcurrency)"`, String))
+            @test wasm_run(wcompile(rt_sys, (Int,)), "rt_sys", 1; rettype=Tuple{Int,Int,Bool,Bool,Bool,Bool}) ==
+                  (hc + 1, 64, false, false, false, false)
+        else
+            @wtest rt_sys(1)
+        end
+    end
     @testset "rt_lock" begin @wtest rt_lock(3) end
     @testset "rt_fenv" begin @wtest rt_fenv(1.0) end
     @testset "rt_jloptions" begin @wtest rt_jloptions() end

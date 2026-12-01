@@ -33,10 +33,11 @@ to a WebAssembly module, as juliac compiles a program: the closed world of the e
 points is collected, compiled, and the objects it refers to are serialized into the
 module.
 
-The program is compiled as of the latest world, with juliac's patches (`config.trim_patches`).
-With `world`, as of that world, as it is: the patches would be methods of a later world,
-so none is applied (but those of an open session, [`with_trim_patches`](@ref), in the
-worlds it gives).
+The program is compiled as of the latest world, with juliac's patches (`config.trim_patches`)
+and its host's layer (`HOST_LAYERS`: of a JavaScript host, Julia's convention for JavaScript
+VMs in `Base.Sys`). With `world`, as of that world, as it is: the patches would be methods of
+a later world, so none is applied (but those of an open session, [`with_trim_patches`](@ref),
+in the worlds it gives).
 """
 function compile(entries::Vector; config::Config=Config(), validate::Bool=true,
                  world::Union{Nothing,UInt}=nothing)
@@ -56,7 +57,8 @@ function compile(entries::Vector; config::Config=Config(), validate::Bool=true,
         # the program in the latest world, with juliac's patches
         return with_trim_patches(; patches=[TRIM_PATCHES; config.extra_patches],
                                  bindings=config.patch_bindings) do _, _
-            run(Base.get_world_counter())
+            # (and the host's layer, for this compilation)
+            with_host_layer(() -> run(Base.get_world_counter()), config.host)
         end
     end
     return run(something(world, Base.get_world_counter()))

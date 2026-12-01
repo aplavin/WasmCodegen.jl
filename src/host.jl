@@ -21,13 +21,22 @@ const JS_HOST = normpath(joinpath(@__DIR__, "..", "js", "julia.mjs"))
 const HOST_PRIMITIVES = Dict(:write_byte => (ValType[I32, I32], ValType[]),
                              :entropy => (ValType[], ValType[I64]),
                              :hrtime => (ValType[], ValType[I64]),
-                             :clock_now => (ValType[], ValType[F64]))
+                             :clock_now => (ValType[], ValType[F64]),
+                             :cpu_threads => (ValType[], ValType[I64]))
+
+"""
+The global variables of Base a host gives the module when it starts, by the host primitive
+whose result each is: of a JavaScript host, `Sys.CPU_THREADS` (natively set when Julia starts
+to the system's logical processors), `julia.cpu_threads()`, its `navigator.hardwareConcurrency`
+(of pages, workers and Node). Of WASI's, none: the build machine's.
+"""
+const HOST_GLOBAL_INITS = Dict(:js => Dict((Base.Sys, :CPU_THREADS) => :cpu_threads))
 
 """
     host_func!(cgm, name) -> Func
 
 The function of the host primitive `name` (`:write_byte`, `:entropy`, `:hrtime`,
-`:clock_now`): the import `julia.name`, or for WASI a function of the module over WASI's.
+`:clock_now`, `:cpu_threads`): the import `julia.name`, or for WASI a function of the module over WASI's.
 """
 function host_func!(cgm::CGModule, name::Symbol)
     cgm.config.host === :wasi && return wasi_func!(cgm, name)
