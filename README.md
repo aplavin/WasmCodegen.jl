@@ -60,7 +60,9 @@ two interfaces, `Config(host = ...)`:
 
 - `:js` (the default): a few functions of the import module `julia`, which
   [`js/julia.mjs`](js/julia.mjs) provides (its `instantiate`, or `createHost` for the
-  imports alone). `WasmCodegen.JS_HOST` is its path, to copy next to a module.
+  imports alone). `WasmCodegen.JS_HOST` is its path, to copy next to a module. ENV in a JS
+  host: a program started with no environment variables (`setenv` and `unsetenv` change
+  the module's own; the host's environment is WASI's, below).
 - `:wasi`: [WASI preview 1](https://github.com/WebAssembly/WASI/blob/main/legacy/preview1/docs.md)
   (`fd_write`, `random_get`, `clock_time_get`), for WASI runtimes, as other languages
   compiling to Wasm do (Go's `wasip1`, Kotlin's `wasmWasi`). The module exports its

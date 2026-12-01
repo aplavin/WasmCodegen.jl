@@ -601,6 +601,12 @@ native code does.
   which reflects on it) is a foldable function returning its name as a Symbol, so that
   inference computes it for a type known at compile time (a `Union` or `UnionAll` is not
   a constant for inference: printing one at run time needs reflection, not supported).
+- **The environment** (`runtime/env.jl`): `ENV` is a snapshot of the host's, read on first
+  use, that `setenv` and `unsetenv` change (the module's own copy). Of a WASI host, its
+  `environ_get`; a JavaScript host (`host = :js`) has no environment, so ENV in a JS host is
+  a program started with no environment variables: `Env.host_entries` is empty there, a
+  method of the host's own table (`EXTENSION_METHODS[:js]`; a module's overlay tables are
+  those of its host and of its extensions), and the module needs no linear memory.
 - **Primitives**: runtime functions whose calls the code generator compiles to the host's
   (`host.jl`): `write_byte(fd, byte)` and `flush_output(fd)` (the end of a write),
   `entropy()` (the seed of the task's random number generator), `hrtime()` (`time_ns()`: a

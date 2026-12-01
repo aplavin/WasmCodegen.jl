@@ -94,6 +94,38 @@ function env_oversize()
     return first && second && clean_first && clean_second
 end
 
+# A JavaScript host has no environment: a program started with no environment variables, which
+# `setenv`/`unsetenv` change (of the module's own)
+function js_env_ops()
+    out = IOBuffer()
+    print(out, "empty ", isempty(ENV), " ", length(ENV), ";")
+    print(out, "get ", get(ENV, "HOME", "def"), " ", haskey(ENV, "PATH"), ";")
+    ENV["A_VAR"] = "1"
+    ENV["B_VAR"] = "x=y"
+    print(out, "set ", ENV["A_VAR"], " ", get(ENV, "B_VAR", "def"), " ", haskey(ENV, "A_VAR"), " ", length(ENV), ";")
+    delete!(ENV, "A_VAR")
+    print(out, "unset ", haskey(ENV, "A_VAR"), " ", get(ENV, "A_VAR", "def"), " ", collect(keys(ENV)), ";")
+    return String(take!(out))
+end
+js_env_print() = (print(Core.stdout, js_env_ops()); Int32(0))
+
+# a value whose printing reads the environment, with a default (as Unitful's exponents do)
+struct Exponent
+    n::Int
+end
+function Base.show(io::IO, e::Exponent)
+    fancy = tryparse(Bool, lowercase(get(ENV, "WCG_FANCY_EXPONENTS", "false")))
+    print(io, "x", something(fancy, false) ? "^(" : "^", e.n, something(fancy, false) ? ")" : "")
+end
+function js_env_show(n::Int)
+    a = string((Exponent(n), Exponent(n + 1)))
+    ENV["WCG_FANCY_EXPONENTS"] = "TRUE"
+    b = string((Exponent(n),))
+    delete!(ENV, "WCG_FANCY_EXPONENTS")
+    println(Core.stdout, a, " ", b)
+    return Int32(0)
+end
+
 end # EnvTests
 
 @testset "environment" begin
@@ -128,6 +160,16 @@ end # EnvTests
     c = WasmCodegen.compile(E.env_oversize, (); config=cfg)
     @test wasm_run(c, "env_oversize"; rettype=Bool,
                    wasi_env=Dict("LARGE" => repeat("x", 1 << 20)))
+end
+
+@testset "environment of a JavaScript host" begin
+    E = EnvTests
+    c = WasmCodegen.compile(E.js_env_print, (); config=WasmCodegen.Config(host=:js))
+    @test wasm_run(c, "js_env_print"; rettype=Int32) == 0
+    @test LAST_OUTPUT[] == "empty true 0;get def false;set 1 x=y true 2;unset false def [\"B_VAR\"];"
+    c = WasmCodegen.compile(E.js_env_show, (Int,); config=WasmCodegen.Config(host=:js))
+    @test wasm_run(c, "js_env_show", 2; rettype=Int32) == 0
+    @test LAST_OUTPUT[] == "(x^2, x^3) (x^(2),)\n"
 end
 
 ## the time of day: the host's clock; local time is UTC in Wasm

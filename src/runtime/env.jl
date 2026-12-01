@@ -1,16 +1,17 @@
-# The environment (`ENV`): a snapshot of the host's (WASI `environ_get`), read on
-# first use, that `setenv`/`unsetenv` change (WASI cannot change the host's). Base's
-# `EnvDict` API is kept: `getenv`, `setenv` and `unsetenv` are these functions
-# (`RUNTIME_CCALLS`), and iterating `ENV` is a method the module compiles in place of Base's
-# (`iterate` below). Wasm only.
-# The initial snapshot supports at most 1 MiB of NUL-terminated name=value bytes and
+# The environment (`ENV`): a snapshot of the host's, read on first use, that `setenv`/`unsetenv`
+# change (the module cannot change the host's). Of a WASI host, its environment
+# (`environ_get`); a JavaScript host has none: the module is a program started with no
+# environment variables (`host_entries`). Base's `EnvDict` API is kept: `getenv`, `setenv` and
+# `unsetenv` are these functions (`RUNTIME_CCALLS`), and iterating `ENV` is a method the module
+# compiles in place of Base's (`iterate` below). Wasm only.
+# The initial WASI snapshot supports at most 1 MiB of NUL-terminated name=value bytes and
 # 1 MiB of wasm32 pointers (262144 entries). Oversize snapshots throw ArgumentError
 # before environ_get; nothing is truncated or published. Later snapshot mutations
 # use Julia storage and do not consume these staging allocations.
 
 module Env
 
-using ..Runtime: @wasm_method, Staging, wasi_check
+using ..Runtime: @wasm_method, Staging, wasi_check, EXTENSION_METHODS
 
 environ_sizes_get(count::UInt32, size::UInt32) =
     ccall((:environ_sizes_get, "wasi_snapshot_preview1"), Int32, (UInt32, UInt32), count, size)
@@ -60,7 +61,16 @@ end
 "The entries, read on first use; host/size errors leave the snapshot unloaded for retry."
 function entries()
     LOADED[] && return ENTRIES
-    read = Staging.with_scope() do
+    read = host_entries()
+    # (published only once complete)
+    append!(ENTRIES, read)
+    LOADED[] = true
+    return ENTRIES
+end
+
+"The host's environment: WASI's (`environ_get`); of a JavaScript host, none (`JS_METHODS`)."
+function host_entries()
+    return Staging.with_scope() do
         wasi_check(environ_sizes_get(Staging.SCRATCH_OUT, Staging.SCRATCH_OUT + UInt32(4)), "environ_sizes_get")
         count = Staging.load32(Staging.SCRATCH_OUT)
         size = Staging.load32(Staging.SCRATCH_OUT + UInt32(4))
@@ -72,11 +82,16 @@ function entries()
         wasi_check(environ_get(ptrs, buf), "environ_get")
         return Entry[entry(cstring_at(Staging.load32(ptrs + UInt32(4i)))) for i in 0:Int(count)-1]
     end
-    # (published only once complete)
-    append!(ENTRIES, read)
-    LOADED[] = true
-    return ENTRIES
 end
+
+"""
+The methods a module for a JavaScript host (`Config(host = :js)`) compiles in place of the
+native ones (`EXTENSION_METHODS[:js]`): the host has no environment, so the module is a
+program started with no environment variables (`setenv` and `unsetenv` change its own).
+"""
+Base.Experimental.@MethodTable(JS_METHODS)
+Base.Experimental.@overlay JS_METHODS host_entries() = Entry[]
+EXTENSION_METHODS[:js] = JS_METHODS
 
 function find(name::String)
     es = entries()

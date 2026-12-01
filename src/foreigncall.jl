@@ -92,8 +92,8 @@ function emit_import_ccall!(fc::FnCtx, lib::String, name::Symbol, ex::Expr, args
         lib == "julia_task" && fc.cgm.config.tasks !== :jspi &&
             unsupported("the task switch `julia_task.", name, "` (`js/julia_task.mjs`), for `Config(tasks = :jspi)`")
         lib == "wasi_snapshot_preview1" && fc.cgm.config.host !== :wasi &&
-            unsupported("the WASI function ", name, " in a module for JavaScript (file IO, the environment and ",
-                        "the like need `Config(host = :wasi)`)")
+            unsupported("the WASI function ", name, " in a module for JavaScript (file IO and the like ",
+                        "need `Config(host = :wasi)`)")
         # (the memory their pointers address: `Runtime.Staging`)
         staging_memory!(fc.cgm)
     end

@@ -85,7 +85,8 @@ function compile_in_world(entries::Vector{Entry}, config::Config, validate::Bool
     Runtime.sync_gensym_counter!()
     # (the bindings that name functions and enums, as of this compilation)
     empty!(Runtime.FUNCTION_SHOWS); empty!(Runtime.ENUM_SHOWS)
-    extensions = config.host_extensions
+    # (the method tables of the host, `EXTENSION_METHODS[:js]`, and of its extensions)
+    extensions = Symbol[config.host; config.host_extensions]
     t = time_ns()
     mis = Core.MethodInstance[entry_instance(e.f, e.argtypes; world, extensions) for e in entries]
     w = collect_world(mis; world, verify=config.verify, extensions)
