@@ -421,17 +421,9 @@ function verify_trim(io::IO, codeinfos::Vector{Any}, entries::Vector{Core.Method
                  ((only_if_reached(mi) || compile_time_instance(mi) || replacement(mi) !== nothing) &&
                   !(mi in compiled)))
     end
-    # (the rest as `verify_typeinf_trim`)
-    counts = [0, 0]
-    io = IOContext{IO}(io)
-    for (warn, desc) in errors
-        severity = warn ? 2 : 1
-        no = (counts[severity] += 1)
-        printstyled(io, "Error #", no, ": "; color=Base.error_color(), bold=true)
-        # (Julia 1.12's has no `warn`)
-        VERSION >= v"1.13-" ? TV.verify_print_error(io, desc, parents, warn) :
-                              verify_print_error_1_12(io, desc, parents)
-    end
+    # (the rest as `verify_typeinf_trim`; the errors printed in the program's world, whose
+    # functions, types and bindings they show: this code's world is older than theirs)
+    counts = Base.invoke_in_world(world, print_trim_errors, IOContext{IO}(io), errors, parents)
     if counts[1] > 0 || counts[2] > 0
         print(io, "Trim verify finished with ")
         if counts[1] > 0
@@ -449,6 +441,21 @@ function verify_trim(io::IO, codeinfos::Vector{Any}, entries::Vector{Core.Method
         counts[1] > 0 && !onlywarn && throw(Core.TrimFailure())
     end
     return nothing
+end
+
+# the verifier's errors, numbered; the numbers of errors and of warnings
+function print_trim_errors(io::IOContext{IO}, errors, parents)
+    TV = CC.TrimVerifier
+    counts = [0, 0]
+    for (warn, desc) in errors
+        severity = warn ? 2 : 1
+        no = (counts[severity] += 1)
+        printstyled(io, "Error #", no, ": "; color=Base.error_color(), bold=true)
+        # (Julia 1.12's has no `warn`)
+        VERSION >= v"1.13-" ? TV.verify_print_error(io, desc, parents, warn) :
+                              verify_print_error_1_12(io, desc, parents)
+    end
+    return counts
 end
 
 # Julia 1.12's verifier prints the stack of an error's statement by following the parents of

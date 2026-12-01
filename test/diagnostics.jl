@@ -127,3 +127,21 @@ end
     @test WasmCodegen.RuntimeCcall(identity, [:val, :skip]).args == [:val, :skip]
     @test_throws ArgumentError WasmCodegen.RuntimeCcall(identity, [:val, :ignore])
 end
+
+# The verifier's report shows the program's values in the program's world: a function defined
+# after the code generator was loaded is printed without a binding read in an older world
+# (Julia's "access to binding ... prior to its definition world" warning)
+dg_target(x) = x + 1
+dg_dynamic(x::Int) = Base.inferencebarrier(dg_target)(x)
+
+@testset "trim report in the program's world" begin
+    err = Pipe()
+    report = redirect_stderr(err) do
+        WasmCodegen.with_trim_patches() do _, w
+            WasmCodegen.trim_check([WasmCodegen.entry_instance(dg_dynamic, (Int,); world=w)]; world=w, onlywarn=true)
+        end
+    end
+    close(err.in)
+    @test occursin("dg_target", report)
+    @test !occursin("Detected access to binding", read(err, String))
+end
