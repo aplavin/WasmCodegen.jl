@@ -868,7 +868,8 @@ into, found from its owner's kind at run time; `jl_ptr_load_bits4/8(address, own
 bytes at once (see `finish_typed_ptr_helper!`); `jl_ptr_load_owner(address, owner) -> owner` or
 `jl_ptr_store_owner(address, owner, stored)` (`:loadowner`, `:storeowner`): the owner of the
 pointer whose address is at `address` (see `finish_owner_helper!`); or `jl_ptr_byte_view(owner)
--> (array, base, len)` (`:view`), the byte view of an owner (`byte_view!`). Their bodies are generated with the
+-> (array, base, len)` (`:view`), the byte view of an owner (`byte_view!`); or `jl_ptr_copy_bytes(owner, off,
+bytes, j, n, back) -> i32` (`:copybytes`, `Runtime.copy_element_bytes`). Their bodies are generated with the
 module's types (`finish_pointers!`).
 """
 function ptr_byte_helper!(cgm::CGModule, kind)
@@ -883,6 +884,8 @@ function ptr_byte_helper!(cgm::CGModule, kind)
                                    add_func!(cgm.mod, "jl_ptr_load_bits" * string(kind)[end], ValType[I64, jl], ValType[I64])) :
         kind isa Tuple && kind[1] === :view ? add_func!(cgm.mod, "jl_ptr_view_" * lowercase(string(kind[2])), ValType[jl],
                   ValType[RefType(array_type!(cgm.types, kind[2]), true), I64, I64]) :
+        kind === :copybytes ? (ptr_byte_helper!(cgm, :view);
+                               add_func!(cgm.mod, "jl_ptr_copy_bytes", ValType[jl, I64, jl, I64, I64, I32], ValType[I32])) :
         kind in (:store8, :store4) ? (ptr_byte_helper!(cgm, :store);
                                      add_func!(cgm.mod, "jl_ptr_store_bits" * string(kind)[end], ValType[I64, jl, I64], ValType[])) :
         add_func!(cgm.mod, "jl_ptr_byte_view", ValType[jl],
@@ -1370,6 +1373,8 @@ function finish_pointers!(cgm::CGModule)
         f = get(cgm.helpers, (:ptr, (:view, stg)), nothing)
         f === nothing || finish_typed_view!(cgm, f, stg, byte_owners(cgm))
     end
+    f = get(cgm.helpers, (:ptr, :copybytes), nothing)
+    f === nothing || finish_copy_bytes!(cgm, f, byte_owners(cgm), leaf_memory_owners(cgm))
     for kind in (:load8, :load4, :store8, :store4)
         f = get(cgm.helpers, (:ptr, kind), nothing)
         f === nothing && continue
@@ -1421,6 +1426,120 @@ function finish_owner_helper!(cgm::CGModule, f::Func, kind::Symbol, objects)
         end!(b)
     end
     kind === :loadowner && emit!(b, :ref_null, jl)
+    finish!(b)
+end
+
+# the body of `jl_ptr_copy_bytes(o, off, bytes, j, n, back) -> i32` (`Runtime.copy_element_bytes`),
+# by the type id of `o`: of a memory stored in the byte array, one `array.copy`; of a memory of
+# elements stored as Julia lays them out (`owners`) or as their leaves (`leafmems`), a loop over
+# the elements, each leaf's bits stored as bytes into the array of `bytes` (or read from it)
+function finish_copy_bytes!(cgm::CGModule, f::Func, owners, leafmems)
+    ts = cgm.types
+    bt = array_type!(ts, I8)
+    b = Builder(cgm.mod, f)
+    barr = add_local!(f, RefType(bt, true))
+    blen, base, bits = add_local!(f, I64), add_local!(f, I64), add_local!(f, I64)
+    tid, i, e, p = add_local!(f, I32), add_local!(f, I32), add_local!(f, I32), add_local!(f, I32)
+    arrays = Dict{TypeRef,Int}()
+    fail!() = (if!(b); emit!(b, :i32_const, 0); return!(b); end!(b))
+    push32!(k) = (emit!(b, :local_get, k); emit!(b, :i32_wrap_i64))
+    # the array of the bytes, holding the bytes j to j + n
+    emit!(b, :local_get, 0); emit!(b, :ref_is_null); fail!()
+    emit!(b, :local_get, 2); call!(b, ptr_byte_helper!(cgm, :view))
+    emit!(b, :local_set, blen); emit!(b, :local_set, base); emit!(b, :local_set, barr)
+    emit!(b, :local_get, barr); emit!(b, :ref_is_null); fail!()
+    emit!(b, :local_get, 3); emit!(b, :local_get, 4); emit!(b, :i64_add)
+    emit!(b, :local_get, blen); emit!(b, :i64_gt_u); fail!()
+    emit!(b, :local_get, 0); emit!(b, :struct_get, ts.jlvalue, 0); emit!(b, :local_set, tid)
+    # (struct type, array type, storage, element size, array elements per element, leaves as
+    # (index among those, byte offset, byte size), type ids)
+    kinds = [[(st, at, stg, storage_bytes(stg), 1, [(0, 0, storage_bytes(stg))], ids) for ((st, at, stg), ids) in owners];
+             [(st, at, stg, esz, stride, leaves, (id,)) for (id, st, at, stg, esz, stride, leaves) in leafmems]]
+    for (st, at, stg, esz, stride, leaves, ids) in kinds
+        a = get!(() -> add_local!(f, RefType(at, true)), arrays, at)
+        push_tid_in!(b, tid, ids)
+        if!(b)
+        emit!(b, :local_get, 0); emit!(b, :ref_cast, st); emit!(b, :struct_get, st, DATA_FIELD)
+        emit!(b, :local_set, a)
+        # whole elements, within the memory
+        if esz > 1
+            emit!(b, :local_get, 1); emit!(b, :local_get, 4); emit!(b, :i64_or)
+            emit!(b, :i64_const, esz); emit!(b, :i64_rem_u); emit!(b, :i64_const, 0); emit!(b, :i64_ne); fail!()
+        end
+        emit!(b, :local_get, 1); emit!(b, :local_get, 4); emit!(b, :i64_add)
+        emit!(b, :local_get, a); emit!(b, :array_len); emit!(b, :i64_extend_i32_u)
+        stride != 1 && (emit!(b, :i64_const, stride); emit!(b, :i64_div_u))
+        esz != 1 && (emit!(b, :i64_const, esz); emit!(b, :i64_mul))
+        emit!(b, :i64_gt_u); fail!()
+        if at == bt
+            # bytes: one copy, which may overlap (a String and the Memory sharing its bytes)
+            emit!(b, :local_get, 5)
+            if!(b)
+            emit!(b, :local_get, a); push32!(1); emit!(b, :local_get, barr); push32!(3); push32!(4)
+            emit!(b, :array_copy, bt, bt)
+            else!(b)
+            emit!(b, :local_get, barr); push32!(3); emit!(b, :local_get, a); push32!(1); push32!(4)
+            emit!(b, :array_copy, bt, bt)
+            end!(b)
+            emit!(b, :i32_const, 1); return!(b)
+            end!(b)
+            continue
+        end
+        # the array elements from i to e, the bytes from p
+        emit!(b, :local_get, 1); emit!(b, :i64_const, esz); emit!(b, :i64_div_u); emit!(b, :i32_wrap_i64)
+        stride != 1 && (emit!(b, :i32_const, stride); emit!(b, :i32_mul))
+        emit!(b, :local_set, i)
+        emit!(b, :local_get, 1); emit!(b, :local_get, 4); emit!(b, :i64_add)
+        emit!(b, :i64_const, esz); emit!(b, :i64_div_u); emit!(b, :i32_wrap_i64)
+        stride != 1 && (emit!(b, :i32_const, stride); emit!(b, :i32_mul))
+        emit!(b, :local_set, e)
+        push32!(3); emit!(b, :local_set, p)
+        padded = sum(last, leaves) < esz
+        emit!(b, :local_get, 5)
+        if!(b)
+        for back in (true, false)
+            back || else!(b)
+            block!(b); loop!(b)
+            emit!(b, :local_get, i); emit!(b, :local_get, e); emit!(b, :i32_ge_u); br_if!(b, 1)
+            if !back && padded
+                emit!(b, :local_get, barr); emit!(b, :local_get, p); emit!(b, :i32_const, 0)
+                emit!(b, :i32_const, esz); emit!(b, :array_fill, bt)
+            end
+            for (k, loff, nb) in leaves
+                push_byte!(t) = (emit!(b, :local_get, barr); emit!(b, :local_get, p);
+                                 emit!(b, :i32_const, loff + t); emit!(b, :i32_add))
+                push_elem!() = (emit!(b, :local_get, a); emit!(b, :local_get, i);
+                                k != 0 && (emit!(b, :i32_const, k); emit!(b, :i32_add)))
+                if back
+                    # the leaf's bits from its bytes, little-endian
+                    push_elem!()
+                    for t in 0:nb-1
+                        push_byte!(t); emit!(b, :array_get_u, bt); emit!(b, :i64_extend_i32_u)
+                        t > 0 && (emit!(b, :i64_const, 8t); emit!(b, :i64_shl); emit!(b, :i64_or))
+                    end
+                    bits_to_storage!(b, stg)
+                    emit!(b, :array_set, at)
+                else
+                    push_elem!(); get_elem_bits!(b, at, stg); emit!(b, :local_set, bits)
+                    for t in 0:nb-1
+                        push_byte!(t)
+                        emit!(b, :local_get, bits)
+                        t > 0 && (emit!(b, :i64_const, 8t); emit!(b, :i64_shr_u))
+                        emit!(b, :i32_wrap_i64)
+                        emit!(b, :array_set, bt)
+                    end
+                end
+            end
+            emit!(b, :local_get, i); emit!(b, :i32_const, stride); emit!(b, :i32_add); emit!(b, :local_set, i)
+            emit!(b, :local_get, p); emit!(b, :i32_const, esz); emit!(b, :i32_add); emit!(b, :local_set, p)
+            br!(b, 0)
+            end!(b); end!(b)
+        end
+        end!(b)
+        emit!(b, :i32_const, 1); return!(b)
+        end!(b)
+    end
+    emit!(b, :i32_const, 0)
     finish!(b)
 end
 

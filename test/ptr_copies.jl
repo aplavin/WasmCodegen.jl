@@ -1,7 +1,8 @@
 # Copies of bytes through pointers whose origin the code generator does not know (pointers held
 # in a vector): `memmove` between memories of bytes (either direction, overlapping or not), from
-# a String, from a memory of wider elements (byte by byte, as before); and IOStream reads and
-# writes through such pointers, through the stream's buffer and around it.
+# a String, between a memory of wider elements and bytes (whole elements: a loop over them; else
+# byte by byte); and IOStream reads and writes through such pointers, through the stream's buffer
+# and around it.
 
 function pc_sum(a)
     acc = 0
@@ -34,7 +35,8 @@ function pc_from_string(k::Int)
     return pc_sum(a)
 end
 
-# a pointer into a memory of 16-bit elements: copied byte by byte, as before
+# a pointer into a memory of 16-bit elements: within an element, copied byte by byte; whole
+# elements, by element
 function pc_from_wider(k::Int)
     c = UInt16[i * 257 + k for i in 1:100]
     a = zeros(UInt8, 300)
@@ -44,6 +46,42 @@ function pc_from_wider(k::Int)
         unsafe_copyto!(ps[2], ps[1] + 7, 20)
     end
     return (pc_sum(a), pc_sum(c))
+end
+
+# isbits elements to bytes at any byte offset, and back (`Runtime.copy_element_bytes`): elements
+# stored as Julia lays them out (one array element each, or a few: ComplexF64, Int128, a tuple),
+# and as widened leaves with padding
+struct PcPadded
+    a::Int8
+    b::Float32
+end
+struct PcPair
+    x::Float64
+    y::Int32
+end
+pc_value(::Type{T}, i) where {T<:Number} = T(i % 100)
+pc_value(::Type{Bool}, i) = isodd(i)
+pc_value(::Type{Char}, i) = Char(0x3b1 + i % 20)
+pc_value(::Type{NTuple{3,UInt16}}, i) = (UInt16(i), UInt16(2i), UInt16(i + 7))
+pc_value(::Type{PcPadded}, i) = PcPadded(Int8(i % 100 - 50), Float32(i) / 4)
+pc_value(::Type{PcPair}, i) = PcPair(i / 8, Int32(-i))
+
+function pc_elements(::Type{T}, k::Int, off::Int) where {T}
+    x = T[pc_value(T, i * k) for i in 1:1000]
+    n = sizeof(x)
+    b = zeros(UInt8, n + off + 5)
+    y = Vector{T}(undef, length(x))
+    ps = Ptr{UInt8}[pointer(b), Ptr{UInt8}(pointer(x)), Ptr{UInt8}(pointer(y))]
+    GC.@preserve b x y begin
+        unsafe_copyto!(ps[1] + off, ps[2], n)
+        unsafe_copyto!(ps[3], ps[1] + off, n)
+    end
+    # (natively the bytes of padding are any)
+    return (Base.datatype_haspadding(T) ? 0 : pc_sum(b), y == x)
+end
+const PC_ELEMENT_TYPES = (Float64, Float32, Int16, Bool, Char, ComplexF64, Int128, NTuple{3,UInt16}, PcPadded, PcPair)
+for (i, T) in enumerate(PC_ELEMENT_TYPES)
+    @eval $(Symbol(:pc_elements_, i))(k::Int, off::Int) = pc_elements($T, k, off)
 end
 
 # the owner a copy finds once (`Runtime.owner_bytes`): in Wasm the memory of bytes or the String
@@ -74,6 +112,11 @@ end
     @wtest pc_from_string(3)
     @wtest pc_from_string(17)
     @wtest pc_from_wider(1)
+    for i in eachindex(PC_ELEMENT_TYPES), off in (0, 3, 8)
+        f = getglobal(@__MODULE__, Symbol(:pc_elements_, i))
+        @test f(2, off)[2]
+        @test wasm_run(wcompile(f, (Int, Int)), string(nameof(f)), 2, off; rettype=Tuple{Int,Bool}) == f(2, off)
+    end
 end
 
 module PtrCopiesIO

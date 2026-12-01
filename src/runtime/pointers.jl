@@ -34,6 +34,13 @@ function ptr_memmove(dst::Ptr{UInt8}, src::Ptr{UInt8}, n::UInt)
                 return dst
             end
         end
+        # between a memory of other isbits elements and bytes, either way: one loop over the
+        # elements (`copy_element_bytes`)
+        po, qo = ptr_owner(dst), ptr_owner(src)
+        if po !== nothing && qo !== nothing
+            copy_element_bytes(qo, ptr_offset(src), po, ptr_offset(dst), m, false) && return dst
+            copy_element_bytes(po, ptr_offset(dst), qo, ptr_offset(src), m, true) && return dst
+        end
     end
     # by 8-byte words when both are aligned to 8 (one array access each for a memory of
     # 8-byte elements), the rest byte by byte

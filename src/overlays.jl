@@ -133,6 +133,12 @@ function emit_intrinsic_call!(fc::FnCtx, mi::Core.MethodInstance, ex::Expr, @nos
         push_leaf!(fc, ptr_owner(p))
         end!(fc.b)
         return pop_val!(fc, Any)
+    elseif m.module === Runtime && m.name === :copy_element_bytes
+        for (x, T) in zip(ex.args[3:end], (Any, Int, Any, Int, Int, Bool))
+            push_val!(fc, convert_repr(fc, operand(fc, x), T))
+        end
+        call!(fc.b, ptr_byte_helper!(fc.cgm, :copybytes))
+        return pop_val!(fc, Bool)
     elseif m.module === Runtime && m.name === :reinterpret_bits
         Out = mi.specTypes.parameters[2].parameters[1]
         In = mi.specTypes.parameters[3]
