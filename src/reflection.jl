@@ -46,28 +46,70 @@ end
 
 `a <: b` of two types (of a value that is not one, a TypeError). Types are not made at run
 time: the type objects of the module are those of its image, and the subtyping of each pair
-of them is a table computed when the module is finished (`finish_subtype!`), which a helper
-looks up.
+of them is a table computed when the module is finished (`finish_type_relations!`), which a
+helper looks up.
 """
 function emit_subtype!(fc::FnCtx, a::CGVal, b::CGVal)
     isconstant(a) && isconstant(b) && constant_value(a) isa Type && constant_value(b) isa Type &&
         return const_value(fc, constant_value(a) <: constant_value(b))
-    # (a value that is not a type: a TypeError, as natively, of the first)
+    # (of the first that is not a type)
     for x in (a, b)
-        x.typ <: Type && continue
-        t = emit_isa!(fc, x, Type)
-        notype() = throw_error!(fc, Runtime.throw_builtin_type_error, const_value(fc, :<:),
-                                () -> convert_repr(fc, const_value(fc, Type), Any), () -> convert_repr(fc, x, Any))
-        if isconstant(t)
-            constant_value(t) || return notype()
-        else
-            push_val!(fc, t); emit!(fc.b, :i32_eqz)
-            if!(fc.b); notype(); end!(fc.b)
-        end
+        r = check_type_operand!(fc, :<:, x)
+        r === nothing || return r
     end
-    f = get!(fc.cgm.helpers, :subtype) do
+    return type_relation!(fc, :subtype, a, b)
+end
+
+"""
+    emit_isa_dynamic!(fc, x, t; f = :isa) -> CGVal
+
+`isa(x, t)` of a type `t` known only at run time (of a value that is not a type, the TypeError
+of the builtin `f`), as Julia's `jl_isa`: of a value that is not a type object, `typeof(x) <: t` (the
+table of `<:`); of a type object, from a table of `a isa b` of each pair of the module's types
+(a type object is an instance of more than its kind: `Int isa Type{Int}`).
+"""
+function emit_isa_dynamic!(fc::FnCtx, x::CGVal, t::CGVal; f::Symbol=:isa)
+    r = check_type_operand!(fc, f, t)
+    r === nothing || return r
+    S = x.typ
+    of_value() = type_relation!(fc, :subtype, emit_typeof!(fc, x, DataType), t)
+    of_type() = type_relation!(fc, :isa_type, x, t)
+    typeintersect(S, Type) === Union{} && return of_value()
+    S <: Type && return of_type()
+    res = new_val!(fc, Bool)
+    push_val!(fc, emit_isa!(fc, x, Type))
+    if!(fc.b); open_label!(fc)
+    assign!(fc, res, of_type())
+    else!(fc.b)
+    assign!(fc, res, of_value())
+    end!(fc.b); close_label!(fc)
+    return res
+end
+
+# (`x` an operand of the builtin `f` that takes types: of a value that is not a type, the
+# TypeError, as natively; the thrown value where it never is one, else nothing)
+function check_type_operand!(fc::FnCtx, f::Symbol, x::CGVal)
+    x.typ <: Type && return nothing
+    t = emit_isa!(fc, x, Type)
+    notype() = throw_error!(fc, Runtime.throw_builtin_type_error, const_value(fc, f),
+                            () -> convert_repr(fc, const_value(fc, Type), Any), () -> convert_repr(fc, x, Any))
+    if isconstant(t)
+        constant_value(t) || return notype()
+    else
+        push_val!(fc, t); emit!(fc.b, :i32_eqz)
+        if!(fc.b); notype(); end!(fc.b)
+    end
+    return nothing
+end
+
+"The relations of two type objects that tables over the pairs of the module's types answer at run time."
+const TYPE_RELATIONS = (subtype = (<:), isa_type = isa)
+
+# `rel(a, b)` (a key of `TYPE_RELATIONS`) of two type objects, by the helper looking up its table
+function type_relation!(fc::FnCtx, rel::Symbol, a::CGVal, b::CGVal)
+    f = get!(fc.cgm.helpers, rel) do
         jl = jlvalue_ref(fc.cgm.types)
-        add_func!(fc.cgm.mod, "jl_subtype", ValType[jl, jl], ValType[I32])
+        add_func!(fc.cgm.mod, string("jl_", rel), ValType[jl, jl], ValType[I32])
     end
     push_val!(fc, convert_repr(fc, a, Any))
     push_val!(fc, convert_repr(fc, b, Any))
@@ -75,31 +117,36 @@ function emit_subtype!(fc::FnCtx, a::CGVal, b::CGVal)
     return pop_val!(fc, Bool)
 end
 
-"The number of types above which `finish_subtype!` warns of the size of its table (8 MiB)."
+"The number of types above which `finish_type_relations!` warns of the size of a table (8 MiB)."
 const SUBTYPE_TABLE_WARN = 8192
 
-function finish_subtype!(cgm::CGModule)
-    f = get(cgm.helpers, :subtype, nothing)
-    f === nothing && return
+function finish_type_relations!(cgm::CGModule)
+    for (rel, op) in pairs(TYPE_RELATIONS)
+        f = get(cgm.helpers, rel, nothing)
+        f === nothing || finish_type_relation!(cgm, rel, op, f)
+    end
+end
+
+function finish_type_relation!(cgm::CGModule, rel::Symbol, op, f::Func)
     ts = cgm.types
     types = type_objects(cgm)
     n = length(types)
     index = type_index(cgm, types)
     # (a bit per pair of types: quadratic, 1 MiB of data for 2896 types)
     n > SUBTYPE_TABLE_WARN &&
-        @warn string("WasmCodegen: the table of `<:` of types known only at run time is of ", n,
+        @warn string("WasmCodegen: the table of `", op, "` of types known only at run time is of ", n,
                      " types, ", cld(n * n, 8) >> 20, " MiB of the module")
     bits = zeros(UInt8, cld(n * n, 8))
     for (i, A) in enumerate(types), (j, B) in enumerate(types)
-        if A <: B
+        if op(A, B)
             k = (i - 1) * n + (j - 1)
             bits[k >> 3 + 1] |= UInt8(1) << (k & 7)
         end
     end
     i8s = array_type!(ts, I8)
-    gidx = index_global!(cgm, "jl_subtype_index", index)
+    gidx = index_global!(cgm, string("jl_", rel, "_index"), index)
     bits_seg = add_data!(cgm.mod, bits)
-    gbits = add_global!(cgm.mod, "jl_subtype_table", RefType(i8s, true), true, Inst[Inst(:ref_null, i8s)])
+    gbits = add_global!(cgm.mod, string("jl_", rel, "_table"), RefType(i8s, true), true, Inst[Inst(:ref_null, i8s)])
     b = Builder(cgm.mod, f)
     ka, kb = add_local!(f, I32), add_local!(f, I32)
     # the table of bits, from data on first use

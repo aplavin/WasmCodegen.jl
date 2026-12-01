@@ -450,7 +450,7 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         return emit_isa!(fc, args[1], constant_value(T))
     elseif f === Core.typeassert
         T = args[2]
-        t = isconstant(T) ? emit_isa!(fc, args[1], constant_value(T)) : isa_types!(fc, args[1], T)
+        t = isconstant(T) ? emit_isa!(fc, args[1], constant_value(T)) : isa_types!(fc, args[1], T; f=:typeassert)
         if !(isconstant(t) && constant_value(t))
             push_val!(fc, t)
             emit!(fc.b, :i32_eqz)
@@ -461,10 +461,7 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         end
         return convert_repr(fc, args[1], typ)
     elseif f === Core.typeof
-        x = args[1]::CGVal
-        isconcretetype(x.typ) && return const_value(fc, x.typ)
-        x.typ isa Union && all(isconcretetype, Base.uniontypes(x.typ)) && return typeof_union!(fc, x, typ)
-        return typeof_any!(fc, x, typ)
+        return emit_typeof!(fc, args[1]::CGVal, typ)
     elseif f === Core.tuple
         return make_tuple(fc, typ, CGVal[a for a in args])
     elseif f === Core.ifelse
@@ -559,6 +556,10 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
            args[2] isa CGVal && (args[2].typ === Symbol || args[2].typ === Int || bad_field_index(args[2].typ))
         bad_field_index(args[2].typ) && return field_index_error!(fc, :fieldtype, args[2])
         return fieldtype_dynamic!(fc, constant_value(args[1]), args[2], typ)
+    elseif f === Core.fieldtype && length(args) == 2 && args[1] isa CGVal && args[2] isa CGVal && args[2].typ === Int
+        # (of a type known only at run time, or of no definite fields: a table of the module's types)
+        r = call_runtime!(fc, Runtime.fieldtype_at, CGVal[convert_repr(fc, args[1], Any), args[2]])
+        return convert_repr(fc, r, typ)
     elseif f === Core.apply_type
         all(a -> a isa CGVal && isconstant(a), args) &&
             return const_value(fc, Core.apply_type(map(constant_value, args)...))
@@ -599,13 +600,14 @@ function emit_isdefined!(fc::FnCtx, x::CGVal, i::Int)
 end
 
 """
-`x isa t` of a type `t` not known at compile time, but one of a few (of static type
-`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is): of the one it is.
+`x isa t` of a type `t` not known at compile time: of one of a few (of static type
+`Union{Type{A}, Type{B}, ...}`, as `typeof` of a value of a union is), of the one it is;
+otherwise from the tables of types (`emit_isa_dynamic!`; `f` the builtin, of its TypeError).
 """
-function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
+function isa_types!(fc::FnCtx, x::CGVal, t::CGVal; f::Symbol=:isa)
     Ts = t.typ isa Union ? Base.uniontypes(t.typ) : Any[]
     all(S -> S isa DataType && S.name === Type.body.name && !(S.parameters[1] isa TypeVar), Ts) && !isempty(Ts) ||
-        unsupported("isa with a type not known at compile time (of type ", t.typ, ")")
+        return emit_isa_dynamic!(fc, x, t; f)
     r = new_local!(fc, I32)
     emit!(fc.b, :i32_const, 0); emit!(fc.b, :local_set, r)
     for S in Ts
@@ -617,6 +619,13 @@ function isa_types!(fc::FnCtx, x::CGVal, t::CGVal)
     end
     emit!(fc.b, :local_get, r)
     return pop_val!(fc, Bool)
+end
+
+"`typeof(x)`: known at compile time from the type of `x`, or the type of a value of a union or of an abstract type."
+function emit_typeof!(fc::FnCtx, x::CGVal, @nospecialize(typ))
+    isconcretetype(x.typ) && return const_value(fc, x.typ)
+    x.typ isa Union && all(isconcretetype, Base.uniontypes(x.typ)) && return typeof_union!(fc, x, typ)
+    return typeof_any!(fc, x, typ)
 end
 
 "`typeof(x)` of a value of a union of concrete types: the one it is (a chain of tests)."

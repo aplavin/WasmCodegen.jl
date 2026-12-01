@@ -6,7 +6,7 @@ using Test
 using ..Main: wcompile, wasm_run, WasmCodegen, LAST_OUTPUT
 
 using ..PrintingTests: TYPES, TYPE_NAMES, ENUMS, FUNCS, REFS, type_str, enum_shown, fruit_shown, invalid_shown,
-    func_shown, func_printed, show_typeinfo, show_typeinfo_wasm, many
+    func_shown, func_printed, show_typeinfo, show_typeinfo_wasm, many, show_tuples_wasm, group_error_text_wasm
 
 @testset "printing in a closed world" begin
     @testset "type names" begin
@@ -53,6 +53,17 @@ using ..PrintingTests: TYPES, TYPE_NAMES, ENUMS, FUNCS, REFS, type_str, enum_sho
             @test wasm_run(c, "show_typeinfo_wasm", n; rettype=Int32) == 0
             @test LAST_OUTPUT[] == REFS[(:show_typeinfo, n)]
         end
+    end
+    @testset "tuples and named tuples in typeinfo contexts" begin
+        c = wcompile(show_tuples_wasm, (Int,))
+        for n in (1, 2)
+            @test wasm_run(c, "show_tuples_wasm", n; rettype=Int32) == 0
+            @test LAST_OUTPUT[] == REFS[(:show_tuples, n)]
+        end
+        @test (WasmCodegen.compile(show_tuples_wasm, (Int,); config=WasmCodegen.Config(verify=:error)); true)
+        # (the text of an exception whose message shows one)
+        @test wasm_run(wcompile(group_error_text_wasm, (Int,)), "group_error_text_wasm", 3; rettype=Int32) == 0
+        @test LAST_OUTPUT[] == REFS[(:group_error_text, 3)]
     end
     @testset "print of many arguments" begin
         @test wasm_run(wcompile(many, (Int,)), "many", 3; rettype=Tuple{Int,UInt}) == REFS[(:many, 3)]

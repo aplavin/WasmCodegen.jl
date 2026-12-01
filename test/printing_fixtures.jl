@@ -76,6 +76,36 @@ show_typeinfo_wasm(n::Int) = (show_typeinfo(Core.stdout, n); Int32(0))
 # print and string of more arguments than Base specializes on (32 here)
 many(n::Int) = (s = string("a", n, "b", n + 1, "c", n + 2, "d", n + 3, "e", n + 4, "f", n + 5, "g", n + 6); (sizeof(s), hash(s)))
 
+# tuples and named tuples, shown in the context of their type (`show_delim_array`: an element
+# in the context of its field's type, of the context's `typeinfo` known only at run time)
+@noinline group_key(n::Int) = (; ant_ix = (n, n + 1), ifx = n)
+function show_tuples(io::IO, n::Int)
+    print(io, group_key(n), '\n')
+    print(io, string((n, 2.5, "s")), '\n')
+    show(IOContext(io, :typeinfo => Tuple{Int,Float64}), (n, 1.5)); println(io)
+    show(IOContext(io, :typeinfo => Tuple{Any,Any}), (n, 1.5f0)); println(io)
+    show(IOContext(io, :typeinfo => Tuple{Int,Float32}), (n, 1.5f0)); println(io)
+    show(io, [(n, 1.5f0)]); println(io)
+    show(IOContext(io, :typeinfo => @NamedTuple{a::Int, b::Float32}), (a = n, b = 1.5f0)); println(io)
+    show(IOContext(io, :typeinfo => Tuple{Int,Vararg{Float64}}), (n, 1.0, 2.0)); println(io)
+    show(IOContext(io, :compact => true), [(n, 1.0), (2, 3.0)]); println(io)
+    show(io, [group_key(n), group_key(n + 1)]); println(io)
+    show(io, ((n, 2), (; a = n, b = (3.0, "t")))); println(io)
+end
+show_tuples_wasm(n::Int) = (show_tuples(Core.stdout, n); Int32(0))
+
+# the text of a caught exception whose message shows a named tuple
+@noinline check_group(n::Int) = n > 0 ? throw(ArgumentError(string("no group ", group_key(n)))) : n
+function group_error_text(n::Int)
+    try
+        check_group(n)
+    catch e
+        return sprint(showerror, e)
+    end
+    return ""
+end
+group_error_text_wasm(n::Int) = (println(Core.stdout, group_error_text(n)); Int32(0))
+
 # (natively, with Base's printing: the references)
 const REFS = Dict{Any,Any}()
 for i in 1:length(ENUMS); REFS[(:enum_shown, i)] = enum_shown(i); end
@@ -83,6 +113,8 @@ for i in 1:2; REFS[(:fruit_shown, i)] = fruit_shown(i); end
 for i in 1:length(FUNCS); REFS[(:func_shown, i)] = func_shown(i); REFS[(:func_printed, i)] = func_printed(i); end
 for n in (1, 2); REFS[(:show_typeinfo, n)] = sprint(show_typeinfo, n); end
 REFS[(:many, 3)] = many(3)
+for n in (1, 2); REFS[(:show_tuples, n)] = sprint(show_tuples, n); end
+REFS[(:group_error_text, 3)] = group_error_text(3) * "\n"
 # (an invalid value of an enum: Base prefixes its module)
 const INVALID = reinterpret(Fruit, Int32(17))
 invalid_shown() = shown(INVALID)

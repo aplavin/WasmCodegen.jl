@@ -512,7 +512,13 @@ native code does.
 - **Types at run time** (`reflection.jl`). Types are not made at run time: those a
   program can hold are the ones with objects in its image, all known when the module is
   finished. So what code asks of a type at run time is computed natively for each of them
-  then, and looked up: `<:` in a table of bits over all pairs, and functions of types
+  then, and looked up: `<:` in a table of bits over all pairs; `isa(x, t)` of a type `t`
+  known only at run time as `jl_isa`, `typeof(x) <: t` of a value that is not a type and, of
+  a type object (an instance of more than its kind: `Int isa Type{Int}`), a second table of
+  bits, of `a isa b`; `fieldtype(T, i)` of a type known only at run time (or of no definite
+  fields) from a table of each type's field types by index (`Runtime.FieldTypes`: the native
+  result or exception of each index up to the most fields its types have, one answer for the
+  indices after them, a `Vararg`'s type or the exception, and one for those before); functions of types
   (`Runtime.map_type(f, T)`, as `nonnothing_nonmissing_typeinfo` of `show`) in tables of
   their values, whose objects are added to the image; `x isa Type{<:Real}` (a pattern that
   holds of some types and not others of their kind) in a table of which types are, as a

@@ -66,6 +66,74 @@ let R = WasmCodegen.Runtime
                 end
             end
         end
+        # (Base's `show_delim_array` and `show` of a named tuple, with the context's entry a
+        # `Pair{Symbol,Any}`: `:typeinfo => t` of a type `t` known only at run time is
+        # `Pair{Symbol,typeof(t)}`, whose constructor converts `t` to its own field type by a
+        # dynamic call)
+        function show(io::IO, t::NamedTuple)
+            n = nfields(t)
+            for i = 1:n
+                if typeof(getfield(t, i)) !== fieldtype(typeof(t), i)
+                    show(io, typeof(t))
+                    print(io, "(")
+                    show(io, Tuple(t))
+                    print(io, ")")
+                    return
+                end
+            end
+            if n == 0
+                print(io, "NamedTuple()")
+            else
+                typeinfo = get(io, :typeinfo, Any)
+                print(io, "(")
+                for i = 1:n
+                    show_sym(io, fieldname(typeof(t), i))
+                    print(io, " = ")
+                    show(IOContext(io, Pair{Symbol,Any}(:typeinfo,
+                                   t isa typeinfo <: NamedTuple ? fieldtype(typeinfo, i) : Any)),
+                         getfield(t, i))
+                    if n == 1
+                        print(io, ",")
+                    elseif i < n
+                        print(io, ", ")
+                    end
+                end
+                print(io, ")")
+            end
+        end
+        function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax(Int))
+            print(io, op)
+            if !show_circular(io, itr)
+                recur_io = IOContext(io, :SHOWN_SET => itr)
+                y = iterate(itr)
+                first = true
+                i0 = i1-1
+                while i1 > 1 && y !== nothing
+                    y = iterate(itr, y[2])
+                    i1 -= 1
+                end
+                if y !== nothing
+                    typeinfo = get(io, :typeinfo, Any)
+                    while true
+                        x = y[1]
+                        y = iterate(itr, y[2])
+                        show(IOContext(recur_io, Pair{Symbol,Any}(:typeinfo, itr isa typeinfo <: Tuple ?
+                                                                  fieldtype(typeinfo, i1+i0) :
+                                                                  typeinfo)),
+                             x)
+                        i1 += 1
+                        if y === nothing || i1 > n
+                            delim_one && first && print(io, delim)
+                            break
+                        end
+                        first = false
+                        print(io, delim)
+                        print(io, ' ')
+                    end
+                end
+            end
+            print(io, cl)
+        end
         # (a set is no tuple: `itr isa typeinfo <: Tuple` never holds, and each element is shown
         # in the context's `typeinfo`)
         function show_delim_array(io::IO, itr::AbstractSet, op, delim, cl, delim_one, i1=1, n=typemax(Int))

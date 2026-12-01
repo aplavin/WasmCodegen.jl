@@ -61,7 +61,60 @@ function setprop(k::Int)
     end
 end
 
+# isa, typeassert and fieldtype of types known only at run time (as `show` of a tuple tests and
+# takes apart its context's `typeinfo`): values, among them type objects, against types (and a
+# value that is not one: the builtins' TypeErrors)
+const RT_VALUES = Any[1, 2.5, "s", (1, 2), (1, "a"), Int, Vector{Int}, Union{Int,String}, Union{}, nothing, Tuple{Int,Int}]
+const RT_TYPES = Any[Int, Real, Any, Tuple{Int,Int}, Tuple{Any,Any}, Tuple, Type, DataType, Type{Int}, Type{<:Real},
+                     Union{Int,String}, Vector, UnionAll, Union, Union{}, Type{Union{}}, Tuple{Int,Vararg{Float64}},
+                     Pair, Union{Pair{Int,Int},Pair{Int,Float64}}, Union{Tuple{Int},Tuple{Int,Int}}, NTuple{N,Int} where N,
+                     Integer, Ref{T} where T, 1]
+rt_value(i::Int) = RT_VALUES[i]
+rt_type(j::Int) = RT_TYPES[j]
+# (a value that is not a type: the builtin's TypeError)
+rt_isa(i::Int, j::Int) = try
+    rt_value(i) isa rt_type(j) ? 1 : 0
+catch e
+    e isa TypeError && e.func === :isa ? -1 : -2
+end
+rt_typeassert(i::Int, j::Int) = try
+    rt_value(i)::rt_type(j)
+    1
+catch e
+    e isa TypeError ? (e.func === :typeassert ? (e.got === rt_value(i) ? 2 : 3) : 4) : 5
+end
+# the field type's hash (the native one, `type_hash`), or the exception's kind and parts (the
+# closed-world limit where natively a BoundsError is of a type with free type variables)
+rt_fieldtype(j::Int, i::Int) = try
+    (0, hash(fieldtype(rt_type(j), i)::Type), 0)
+catch e
+    e isa BoundsError ? (1, hash(e.a::Type), e.i::Int) :
+    e isa TypeError ? (2, hash(e.expected), e.got === rt_type(j) ? 1 : 0) :
+    e isa ErrorException && startswith(e.msg::String, "WasmCodegen: closed-world limit") ? (3, UInt(0), 0) : (4, UInt(0), 0)
+end
+unheld_fieldtype(j::Int, i::Int) = try
+    fieldtype(rt_type(j), i)
+    false
+catch e
+    e isa BoundsError && Base.has_free_typevars(e.a)
+end
+
 @testset "run-time reflection without the C runtime" begin
+    @testset "isa, typeassert and fieldtype of types known only at run time" begin
+        for i in 1:length(RT_VALUES), j in 1:length(RT_TYPES)
+            @wtest rt_isa(i, j)
+            @wtest rt_typeassert(i, j)
+        end
+        for j in 1:length(RT_TYPES), i in -1:4
+            if unheld_fieldtype(j, i)
+                @test wasm_run(wcompile(rt_fieldtype, (Int, Int)), "rt_fieldtype", j, i;
+                               rettype=Tuple{Int,UInt,Int}) == (3, UInt(0), 0)
+            else
+                @wtest rt_fieldtype(j, i)
+            end
+        end
+        @test count(((j, i),) -> unheld_fieldtype(j, i), Iterators.product(1:length(RT_TYPES), -1:4)) > 0
+    end
     @testset "modules" begin
         for i in 1:length(MODS)
             @wtest mod_parent(i)

@@ -300,7 +300,7 @@ function finish_module!(cgm::CGModule)
     finish_pointers!(cgm)
     finish_clinkage!(cgm)
     finish_types!(cgm)
-    finish_subtype!(cgm)
+    finish_type_relations!(cgm)
     finish_host!(cgm)
     length(cgm.types.typelist) == ntypes ||
         error("WasmCodegen: ", length(cgm.types.typelist) - ntypes, " types added after the tables over types (",

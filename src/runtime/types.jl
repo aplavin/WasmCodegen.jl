@@ -142,6 +142,61 @@ pair_first_type(@nospecialize(T)) = T isa Type && T !== Union{} && T <: Pair ? f
 pair_second_type(@nospecialize(T)) = T isa Type && T !== Union{} && T <: Pair ? fieldtype(T, 2) : Any
 
 """
+What `fieldtype(T, i)` of an index `i` gives of the type `T`, for `map_type_value`
+(`field_types`): of each index up to the most fields a type of `T` has, the type or the
+exception, natively; of the indices after them, one answer (a tuple type's `Vararg`: its
+type), and of those before the first, one: an exception that does not depend on the index
+but for a `BoundsError`'s (its object is the type, as the C runtime's `get_fieldtype` throws).
+"""
+mutable struct FieldTypes   # (mutable: an object of the image; never mutated)
+    types::Vector{Any}
+    above::Any
+    below::Any
+end
+
+# (natively, when the code generator builds the table)
+function field_types(@nospecialize(T))
+    at(i) = try
+        fieldtype(T, i)
+    catch err
+        err
+    end
+    n = field_bound(T)
+    at_index(at(n + 1), n + 2) == at(n + 2) && at_index(at(0), -1) == at(-1) ||
+        error("WasmCodegen: fieldtype of ", T, " depends on the index beyond its fields")
+    return FieldTypes(Any[held(at(i)) for i in 1:n], held(at(n + 1)), held(at(0)))
+end
+
+# an answer the module can hold: not of a type with free type variables (the `BoundsError` of
+# a `UnionAll` is of its body), which the module's types are not, but the closed-world limit
+held(@nospecialize(r)) = r isa BoundsError && Base.has_free_typevars(r.a) ? FIELDTYPE_UNHELD : r
+const FIELDTYPE_UNHELD = ErrorException(string(
+    "WasmCodegen: closed-world limit: `fieldtype` of a type with type variables at an index beyond ",
+    "its fields (natively a BoundsError of a type with free type variables, which a module does not hold)"))
+
+# the most fields a type of `T` has (of its `DataType`s)
+field_bound(T::DataType) = length(Base.datatype_fieldtypes(T))
+field_bound(T::UnionAll) = field_bound(Base.unwrap_unionall(T))
+field_bound(T::Union) = max(field_bound(T.a), field_bound(T.b))
+field_bound(::Core.TypeofBottom) = 0
+
+# `fieldtype`'s answer `r` of one index, as of the index `i`: a `BoundsError` is of the index
+at_index(@nospecialize(r), i::Int) = r isa BoundsError ? BoundsError(r.a, i) : r
+
+"""
+`fieldtype(T, i)` of a type `T` known only at run time (or of a type of no definite fields):
+from a table over the module's types (`FieldTypes`), the native result or exception.
+"""
+function fieldtype_at(@nospecialize(T), i::Int)
+    T isa Type || throw(TypeError(:fieldtype, "", DataType, T))
+    ft = map_type_value(field_types, T)::FieldTypes
+    n = length(ft.types)
+    r = at_index(i < 1 ? ft.below : i > n ? ft.above : ft.types[i], i)
+    r isa Exception && throw(r)
+    return r
+end
+
+"""
     by_type(f, x, y) -> Bool
 
 `f(x, y, typeof(x))` for the type of `x`, if the module has a case of `f` for it: the code
