@@ -109,7 +109,7 @@ function js_env_ops()
 end
 js_env_print() = (print(Core.stdout, js_env_ops()); Int32(0))
 
-# a value whose printing reads the environment, with a default (as Unitful's exponents do)
+# a value whose printing reads an option from the environment, with a default
 struct Exponent
     n::Int
 end

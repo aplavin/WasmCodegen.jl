@@ -14,7 +14,7 @@ sys_print() = (sys_text(Core.stdout); Int32(0))
 # callers native evaluation would fold with the build machine's answers
 @noinline on_apple() = Sys.isapple()
 @noinline kernel_is(k::Symbol) = Sys.KERNEL === k
-# a value whose printing has a default of the OS (as Unitful's exponents, fancy on Apple)
+# a value whose printing has a default of the OS (fancy on Apple)
 struct Exponent
     n::Int
 end

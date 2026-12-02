@@ -78,7 +78,7 @@ many(n::Int) = (s = string("a", n, "b", n + 1, "c", n + 2, "d", n + 3, "e", n + 
 
 # tuples and named tuples, shown in the context of their type (`show_delim_array`: an element
 # in the context of its field's type, of the context's `typeinfo` known only at run time)
-@noinline group_key(n::Int) = (; ant_ix = (n, n + 1), ifx = n)
+@noinline group_key(n::Int) = (; ix = (n, n + 1), id = n)
 function show_tuples(io::IO, n::Int)
     print(io, group_key(n), '\n')
     print(io, string((n, 2.5, "s")), '\n')
