@@ -123,7 +123,7 @@ const FOREIGNCALL_HINTS = Pair{Regex,String}[
     r"^jl_(type_intersection|type_morespecific|type_unionall|has_concrete_subtype|widen_diagonal|new_datatype|new_typename_in|new_primitivetype|new_typevar|instantiate_type|instantiate_unionall|apply_type|apply_tuple_type|apply_array_type|type_union|subtype|intersect_types|has_empty_intersection|find_free_typevars)" =>
         "typeintersect/typejoin/Type{...} construction/<: of types known only at run time: the type system",
     r"^jl_(switch|set_next_task|get_next_task|wakeup_thread|wakeup_threadpool|queue_work|adopt_thread)" =>
-        "@async/@spawn/schedule/Threads.@threads: the program has one task and one thread",
+        "yieldto/@threadcall, the scheduler's task switches and threads: no switches without Config(tasks = :jspi), and one thread",
     r"^(jl_spawn|jl_uv_process_|uv_process_kill|uv_kill)" =>
         "run/pipeline/open of a Cmd: processes do not exist in Wasm",
     r"^(jl_tcp_|jl_udp_|jl_sockaddr_|jl_getaddrinfo|jl_getnameinfo|jl_next_from_addrinfo|jl_has_so_reuseport|jl_uv_interface_|uv_tcp_|uv_udp_|uv_pipe|uv_accept|uv_listen)" =>
