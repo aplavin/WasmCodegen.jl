@@ -128,6 +128,23 @@ function locks(i::Int)
             trylock(RLOCK) && (unlock(RLOCK); true), once, c.s === "x")
 end
 
+# making a task, in a program of one task: an error where it runs, so code that makes tasks
+# only for more threads than one compiles
+spawn_one(n::Int) = n == 1 ? 1 : fetch(Threads.@spawn n)::Int
+function spawn_caught(n::Int)
+    try
+        spawn_one(n)
+    catch e
+        e isa ConcurrencyViolationError && e.msg::String == "creating a task in a program of one task" ? -1 : -2
+    end
+end
+# a cache hint (as DataStructures' SwissDict gives)
+function prefetch(n::Int)
+    x = [n, 2n]
+    GC.@preserve x ccall("llvm.prefetch", llvmcall, Cvoid, (Ptr{Int}, Int32, Int32, Int32), pointer(x), 0, 3, 1)
+    return sum(x)
+end
+
 # Threads.Atomic (Julia 1.12 writes its operations as LLVM IR)
 function atomics(i::Int)
     a = Threads.Atomic{Int}(i)
@@ -151,6 +168,11 @@ end
     for i in 0:2
         @wtest locks(i)
     end
+    @wtest spawn_one(1)
+    c = wcompile(spawn_caught, (Int,))
+    @test wasm_run(c, "spawn_caught", 1; rettype=Int) == 1
+    @test wasm_run(c, "spawn_caught", 2; rettype=Int) == -1
+    @wtest prefetch(5)
     for n in 1:3
         @wtest deepcopies(n)
     end

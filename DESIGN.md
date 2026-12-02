@@ -432,11 +432,13 @@ Atomic operations on fields (`swapfield!`, `modifyfield!`, `replacefield!`,
 LLVM's atomic instructions it is written with) are the loads and stores they are: a
 program runs as one task on one thread. So locks are taken without contention; waiting
 (`wait()`, a contended lock) can only wait forever and scheduling another task has none to
-schedule, so both throw a `ConcurrencyViolationError` in place of the scheduler. The C
-runtime's finalizer and CPU hints are no-ops, and its thread queries say the main thread
-(thread 1, in the pool of id 0, as natively). LLVM intrinsics that code calls with `ccall("llvm.<name>.<type>", llvmcall,
+schedule, so making a task, and waits that need another task, throw a
+`ConcurrencyViolationError` in place of the scheduler (code that makes tasks only for more
+threads than one compiles). The C runtime's finalizer and CPU hints are no-ops, and its
+thread queries say the main thread (thread 1, in the pool of id 0, as natively). LLVM intrinsics that code calls with `ccall("llvm.<name>.<type>", llvmcall,
 ...)` (`fmuladd`, `fma`, `sqrt`, `fabs`, `copysign`, rounding), on floats or on vectors of
-them (`NTuple{N,VecElement{T}}`, element by element), are the matching Julia intrinsics:
+them (`NTuple{N,VecElement{T}}`, element by element), are the matching Julia intrinsics
+(`llvm.prefetch`, a cache hint, is nothing):
 LinearSolve's blocked LU kernel is written with `llvm.fmuladd.v4f64` on vectors loaded
 through pointers. Other `llvmcall` IR (VectorizationBase's, LoopVectorization's) is not
 supported.

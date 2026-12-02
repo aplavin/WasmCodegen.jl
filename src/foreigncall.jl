@@ -293,6 +293,11 @@ function emit_foreigncall!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         return emit_rethrow!(fc, args[1])
     elseif name === :jl_current_exception
         return emit_the_exception!(fc)
+    elseif name === :jl_new_task && fc.cgm.config.tasks === :none
+        # one task: no other can be made, an error where it runs (as `enq_work` and `wait`,
+        # `overlays.jl`), so that code making tasks only for more threads than the one compiles
+        return throw_error!(fc, Runtime.throw_concurrency_error,
+                            () -> const_value(fc, "creating a task in a program of one task"))
     elseif typ === Union{}
         unreachable!(fc.b)
         return bottom()
@@ -342,9 +347,11 @@ const LLVM_INTRINSICS = Dict("fmuladd" => II.muladd_float, "fma" => II.fma_float
     emit_llvm_intrinsic!(fc, name, args, typ) -> CGVal
 
 The call of the LLVM intrinsic `name` on floats, or on vectors of them (tuples of
-`VecElement`s) element by element.
+`VecElement`s) element by element; `llvm.prefetch`, nothing.
 """
 function emit_llvm_intrinsic!(fc::FnCtx, name::String, args::Vector{Any}, @nospecialize(typ))
+    # a hint to the cache, of no effect on the result: Wasm has no prefetch
+    (name == "llvm.prefetch" || startswith(name, "llvm.prefetch.")) && return ghost(Nothing, nothing)
     parts = split(name, '.')
     f = length(parts) == 3 ? get(LLVM_INTRINSICS, parts[2], nothing) : nothing
     f === nothing && unsupported("the LLVM intrinsic ", name)

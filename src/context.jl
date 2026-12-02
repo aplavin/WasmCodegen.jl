@@ -152,9 +152,10 @@ Base.@kwdef struct Config
     pre_image_hooks::Vector{Any} = Any[]
     host_extensions::Vector{Symbol} = Symbol[]
     foreign_functions::Vector{Pair{Tuple{Symbol,String},Any}} = Pair{Tuple{Symbol,String},Any}[]
-    "`:none`: a program of one task (waits that need another task throw); `:jspi`: Julia
-    Tasks, each on its own stack (JavaScript Promise Integration), for `host = :wasi` with
-    the `:julia_io` extension: the host provides the `julia_task` imports (`js/julia_task.mjs`)."
+    "`:none`: a program of one task (making a task, and waits that need another task,
+    throw); `:jspi`: Julia Tasks, each on its own stack (JavaScript Promise Integration), for
+    `host = :wasi` with the `:julia_io` extension: the host provides the `julia_task` imports
+    (`js/julia_task.mjs`)."
     tasks::Symbol = :none
     import_libraries::Vector{String} = String[]
     "Mutable objects of the image are created as shells (header and default fields) whose fields
