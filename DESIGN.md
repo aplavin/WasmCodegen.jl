@@ -354,7 +354,9 @@ byte helpers (misaligned, across elements or leaves, the fields of objects). `me
 bytes; but copies between memories of bytes or from a string: the runtime reads the pointer's
 owner once (`Runtime.ptr_owner`, a primitive of the code generator) and copies with
 `array.copy` or a loop over the string's bytes, as IOStream reads and writes through such
-pointers do. An owner whose bytes are not addressable (a memory of references) traps.
+pointers do. Between bytes and a memory of other isbits elements, either way, one loop over the
+elements (`Runtime.copy_element_bytes`, `jl_ptr_copy_bytes`) writes or reads each leaf's bits
+as bytes (padding as zeros). An owner whose bytes are not addressable (a memory of references) traps.
 
 The bytes of memory hold addresses, not owners, so a pointer stored in a memory of bytes and
 loaded back cannot be dereferenced. A pointer field of a mutable object (a `Ref{Ptr{T}}`, the
