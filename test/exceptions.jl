@@ -402,7 +402,28 @@ function memoryref_index_any(i)
     end
 end
 
+# `showerror` of exceptions whose message is text: of types known at compile time, and caught
+# (of no known type)
+const TEXT_ERRORS = (ErrorException("plain"), ErrorException(SubString("plain text", 1, 5)), ArgumentError("bad"),
+                     AssertionError("x > 0"), OverflowError("too big"), DimensionMismatch("1 ≠ 2"))
+const TEXT_ERROR_TEXTS = "plain\nplain\nArgumentError: bad\nAssertionError: x > 0\nOverflowError: too big\nDimensionMismatch: 1 ≠ 2\n"
+known_error_texts()::Int32 = (print(Core.stdout, join(map(e -> sprint(showerror, e) * "\n", TEXT_ERRORS))); Int32(0))
+const ANY_TEXT_ERRORS = Any[TEXT_ERRORS...]
+@noinline throw_any_text_error(i::Int) = throw(ANY_TEXT_ERRORS[i])
+function caught_error_texts()::Int32
+    for i in eachindex(ANY_TEXT_ERRORS)
+        println(Core.stdout, try throw_any_text_error(i); "" catch e; sprint(showerror, e) end)
+    end
+    return Int32(0)
+end
+
 @testset "exceptions" begin
+    @test join(map(e -> sprint(showerror, e) * "\n", TEXT_ERRORS)) == TEXT_ERROR_TEXTS
+    for f in (known_error_texts, caught_error_texts)
+        c = wcompile(f, (); config=test_config(verify=:error))
+        @test wasm_run(c, string(nameof(f)); rettype=Int32) == 0
+        @test LAST_OUTPUT[] == TEXT_ERROR_TEXTS
+    end
     for i in (UInt64(2), 2, 0x02, 3)
         @wtest memoryref_index_any(i)
     end

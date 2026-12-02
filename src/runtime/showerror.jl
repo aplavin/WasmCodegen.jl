@@ -1,8 +1,14 @@
-# The text of exceptions of types not known at compile time. In a closed world, a caught
-# exception (`catch e`) is an `Any`, and `showerror(io, e)` or `sprint(showerror, e)` of it is
-# a dynamic call (compiled as `Host.showerror_dynamic`'s): `showerror_any` shows the exceptions
-# of Base whose message is text, each as Base shows it, by testing for their types. Needs
-# `Errno` (`staging.jl`) before it.
+# The text of exceptions. Base's `showerror` of an exception with a text message prints its
+# `msg::AbstractString`, which is not trim-safe: the module's prints it by its type
+# (`print_text`), for exceptions of known types and caught ones (`by_type`) alike. A caught
+# exception (`catch e`) is an `Any`, and `showerror(io, e)` of it a dynamic call (compiled as
+# `Host.showerror_dynamic`'s); `showerror_any` shows other exceptions of Base by testing for
+# their types. Needs `Errno` (`staging.jl`) before it.
+
+@wasm_method Base.showerror(io::Base.IO, ex::ErrorException) = print_text(io, ex.msg)
+for T in (ArgumentError, AssertionError, OverflowError, DimensionMismatch)
+    @eval @wasm_method Base.showerror(io::Base.IO, ex::$T) = (print(io, $(string(nameof(T), ": "))); print_text(io, ex.msg))
+end
 
 "`showerror(io, e)` of an exception `e` of type `T` (a case of `by_type`): `true`."
 @noinline showerror_as(@nospecialize(e), @nospecialize(io), ::Type{T}) where {T} =
@@ -12,23 +18,12 @@
     showerror_any(io, e)
 
 `showerror(io, e)` of an exception of a type not known at compile time (`catch e`), where
-`showerror(io, e::Any)` would be a dynamic call: the exceptions of Base whose message is
-text, each as Base shows it. A program with exceptions of its own tests for them before
-calling this. Of another exception, a line saying it cannot be shown (the type of an `Any`
-is not known to the runtime).
+`showerror(io, e::Any)` would be a dynamic call and its type's `showerror` is not trim-safe:
+exceptions of Base, each as Base shows it. Of another exception, a line saying it cannot be
+shown (the type of an `Any` is not known to the runtime).
 """
 function showerror_any(io::Base.IO, @nospecialize(e))
-    if e isa ErrorException
-        print_text(io, e.msg)
-    elseif e isa ArgumentError
-        print(io, "ArgumentError: "); print_text(io, e.msg)
-    elseif e isa AssertionError
-        print(io, "AssertionError: "); print_text(io, e.msg)
-    elseif e isa OverflowError
-        print(io, "OverflowError: "); print_text(io, e.msg)
-    elseif e isa DimensionMismatch
-        print(io, "DimensionMismatch: "); print_text(io, e.msg)
-    elseif e isa Base.IOError
+    if e isa Base.IOError
         showerror(io, e::Base.IOError)
     elseif e isa SystemError
         se = e::SystemError
