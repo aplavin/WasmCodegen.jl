@@ -117,8 +117,8 @@ function type_relation!(fc::FnCtx, rel::Symbol, a::CGVal, b::CGVal)
     return pop_val!(fc, Bool)
 end
 
-"The number of types above which `finish_type_relations!` warns of the size of a table (8 MiB)."
-const SUBTYPE_TABLE_WARN = 8192
+"The number of types above which `finish_type_relations!` warns of the size of a relation table (8 MiB)."
+const TYPE_TABLE_WARN = 8192
 
 function finish_type_relations!(cgm::CGModule)
     for (rel, op) in pairs(TYPE_RELATIONS)
@@ -133,7 +133,7 @@ function finish_type_relation!(cgm::CGModule, rel::Symbol, op, f::Func)
     n = length(types)
     index = type_index(cgm, types)
     # (a bit per pair of types: quadratic, 1 MiB of data for 2896 types)
-    n > SUBTYPE_TABLE_WARN &&
+    n > TYPE_TABLE_WARN &&
         @warn string("WasmCodegen: the table of `", op, "` of types known only at run time is of ", n,
                      " types, ", cld(n * n, 8) >> 20, " MiB of the module")
     bits = zeros(UInt8, cld(n * n, 8))
