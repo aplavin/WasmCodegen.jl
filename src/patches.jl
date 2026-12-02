@@ -63,14 +63,7 @@ function with_host_layer(f, host::Symbol)
         end
         return f()
     finally
-        added = Method[]
-        Base.visit(Core.methodtable) do m
-            w0 < m.primary_world <= w1 && push!(added, m)
-        end
-        foreach(Base.delete_method, added)
-        for (m, s, v) in consts
-            latest_global(m, s) === v || Core.eval(m, :(const $s = $(QuoteNode(v))))
-        end
+        undo_definitions(w0, w1, consts)
     end
 end
 
@@ -87,6 +80,20 @@ const COMPILER_WORLD = Ref{UInt}(typemax(UInt))
 const PATCH_SESSION = Ref{Any}(nothing)
 
 latest_global(m::Module, s::Symbol) = Base.invoke_in_world(Base.get_world_counter(), getglobal, m, s)
+
+# Deletes the methods defined in the worlds after `w0` up to `w1` (restoring those they replaced)
+# and rebinds each constant `(m, s, v)` of `consts` to `v`. (The binding as of now: the caller
+# may run in a world before those definitions.)
+function undo_definitions(w0::UInt, w1::UInt, consts)
+    added = Method[]
+    Base.visit(Core.methodtable) do m
+        w0 < m.primary_world <= w1 && push!(added, m)
+    end
+    foreach(Base.delete_method, added)
+    for (m, s, v) in consts
+        latest_global(m, s) === v || Core.eval(m, :(const $s = $(QuoteNode(v))))
+    end
+end
 
 # The patch files that define methods of Base again from the sources of the Julia installation
 # check that those are the sources of the Base that is loaded: the method of the signature
@@ -169,15 +176,7 @@ function with_trim_patches(f; patches=TRIM_PATCHES, bindings=Pair{Symbol,Any}[])
     finally
         PATCH_SESSION[] = nothing
         Runtime.PRE_PATCH_WORLD[] = typemax(UInt)
-        added = Method[]
-        Base.visit(Core.methodtable) do m
-            w0 < m.primary_world <= w1 && push!(added, m)
-        end
-        foreach(Base.delete_method, added)
-        # (the binding as of now: this code runs in the world before the patches)
-        for (m, s, v) in consts
-            latest_global(m, s) === v || Core.eval(m, :(const $s = $(QuoteNode(v))))
-        end
+        undo_definitions(w0, w1, consts)
     end
 end
 
