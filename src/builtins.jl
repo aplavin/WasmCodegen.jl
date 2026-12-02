@@ -669,11 +669,11 @@ end
 """
     get_field_dynamic(fc, x, i, typ) -> CGVal
 
-The field of `x` at the run-time index or name `i` (1-based; out of bounds traps, as a
-BoundsError or FieldError would): an element of the array of a large tuple; for an inline
-tuple of one element type, an element of a temporary array of its elements; otherwise a
-chain of tests of the index (of a tuple of a known number of fields, found by its type at
-run time, `getfield_by_type`: each that field so).
+The field of `x` at the run-time index or name `i` (1-based; out of bounds a BoundsError, no
+field's name a FieldError): an element of the array of a large tuple; for a constant inline
+tuple of one element type, an element of the image's array of its elements
+(`tuple_elements_global!`); otherwise a branch on the index (`for_field_at!`; of a tuple of a
+known number of fields, found by its type at run time, `getfield_by_type`: each that field so).
 """
 function get_field_dynamic(fc::FnCtx, x::CGVal, i::CGVal, @nospecialize(typ))
     T = x.typ
@@ -692,16 +692,13 @@ function get_field_dynamic(fc::FnCtx, x::CGVal, i::CGVal, @nospecialize(typ))
         unsupported("a field of ", T, " at an index not known at compile time")
     n = fieldcount(T)
     idx = checked_field_index!(fc, x, i)
-    if T <: Tuple && l.kind === Inline && is_homogeneous_tuple(T) && n > 4
-        E = fieldtype(T, 1)
-        ml = memory_layout(fc.cgm.types, E)
-        if !ml.boxed && !ml.widened && layout(fc, E).kind !== Ghost
-            push_val!(fc, x)
-            emit!(fc.b, :array_new_fixed, ml.array, length(x.leaves))
-            arr = new_local!(fc, RefType(ml.array, true))
-            emit!(fc.b, :local_set, arr)
-            return array_element_get!(fc, arr, ml, idx)
-        end
+    if isconstant(x) && T <: Tuple && l.kind === Inline && is_homogeneous_tuple(T) && n > MAX_FIELD_CHAIN &&
+       layout(fc, fieldtype(T, 1)).kind !== Ghost
+        ml = memory_layout(fc.cgm.types, fieldtype(T, 1))
+        emit!(fc.b, :global_get, tuple_elements_global!(fc.cgm.image, constant_value(x)))
+        arr = new_local!(fc, RefType(ml.array, true))
+        emit!(fc.b, :local_set, arr)
+        return array_element_get!(fc, arr, ml, idx)
     end
     res = new_val!(fc, typ)
     for_field_at!(k -> assign!(fc, res, get_field(fc, x, k)), fc, idx, n)
@@ -734,8 +731,10 @@ function checked_field_index!(fc::FnCtx, x::CGVal, i::CGVal)
 end
 
 # emit `f(k)` for the field `k` (of `n`) that the checked index `idx` is: a chain of ifs on
-# the index, the last field otherwise
+# the index of up to `MAX_FIELD_CHAIN` fields, a `br_table` over it of more; the last field
+# otherwise
 function for_field_at!(f, fc::FnCtx, idx::CGVal, n::Int)
+    n > MAX_FIELD_CHAIN && return for_field_table!(f, fc, idx, n)
     for k in 1:n
         if k < n
             push_val!(fc, idx)
@@ -749,6 +748,26 @@ function for_field_at!(f, fc::FnCtx, idx::CGVal, n::Int)
     for k in 1:n-1
         end!(fc.b); close_label!(fc)
     end
+end
+
+const MAX_FIELD_CHAIN = 4
+
+# `for_field_at!` as a `br_table`: the block of field `k` ends where `f(k)` is emitted, after
+# which a branch leaves the outermost block
+function for_field_table!(f, fc::FnCtx, idx::CGVal, n::Int)
+    block!(fc.b); exit = open_label!(fc)
+    for _ in 1:n
+        block!(fc.b); open_label!(fc)
+    end
+    push_val!(fc, idx)
+    emit!(fc.b, :i64_const, 1); emit!(fc.b, :i64_sub); emit!(fc.b, :i32_wrap_i64)
+    emit!(fc.b, :br_table, collect(0:n-2), n - 1)
+    for k in 1:n
+        end!(fc.b); close_label!(fc)
+        f(k)
+        k < n && br!(fc.b, br_depth(fc, exit))
+    end
+    end!(fc.b); close_label!(fc)
 end
 
 """

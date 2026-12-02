@@ -282,11 +282,12 @@ identity hash, assigned on first use.
   share bytes); `String` `===` compares contents;
 - large homogeneous tuples (more than 64 leaves) and tuples of unknown length
   (`Tuple{Vararg{T}}`, e.g. from splatting a vector): an immutable object holding an
-  array, which can be indexed at run time; a run-time index into a small inline tuple of
-  one element type builds a temporary array. A tuple held as an object (an `Any`) is one
-  of its concrete type, so a tuple of unknown length becomes one of the concrete type its
-  elements make it, and one is rebuilt as an array from such an object, by helpers per
-  type of unknown length generated over the module's concrete tuple types (section 8);
+  array, which can be indexed at run time; a run-time index into an inline tuple branches on
+  it (a `br_table`) to the copy of that field's leaves, and into a constant one of one element
+  type reads an array of the image. A tuple held as an object (an `Any`) is one of its
+  concrete type, so a tuple of unknown length becomes one of the concrete type its elements
+  make it, and one is rebuilt as an array from such an object, by helpers per type of
+  unknown length generated over the module's concrete tuple types (section 8);
 - type objects (`DataType`s used as values): one interned object per type, holding the type
   id it is; what code asks of them at run time is answered by tables (section 8). A
   `TypeName` has only its name; a `SimpleVector` (a type's parameters) is an array object;

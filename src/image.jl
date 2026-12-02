@@ -470,6 +470,32 @@ function tuple_array_global!(img::Image, @nospecialize(x), l::Layout; register::
     return g
 end
 
+"The key of the array of the elements of the inline tuple `x` (`tuple_elements_global!`)."
+struct TupleElements
+    x::Any
+end
+
+"""
+    tuple_elements_global!(img, x) -> Global
+
+The array of the elements of the tuple `x` of one element type, stored inline: as a
+`Memory` of that type stores them, one per tuple value.
+"""
+function tuple_elements_global!(img::Image, @nospecialize(x::Tuple))
+    key = TupleElements(x)
+    g = get(img.globals, key, nothing)
+    g === nothing || (note_reach!(img, key); return g)
+    note_created!(img, key)
+    mem = Memory{fieldtype(typeof(x), 1)}(undef, length(x))
+    for i in eachindex(x)
+        mem[i] = x[i]
+    end
+    memory_global!(img, mem; tuple_reset=false)
+    g = img.arrays[mem]
+    img.globals[key] = g
+    return g
+end
+
 # a type object: its header and the id of the type it is (the module's one object of the
 # type it represents, whose `objectid` is the native one: see `is_type_object_type`)
 function type_object_global!(img::Image, @nospecialize(x::Type))
