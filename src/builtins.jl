@@ -388,7 +388,10 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
             is_no_field(x.typ, constant_value(idx)) && return no_field!(fc, x.typ, constant_value(idx))
             return get_field(fc, x, field_index(x.typ, constant_value(idx)))
         end
-        return get_field_dynamic(fc, x, idx, typ)
+        # (the last argument, after an ordering or not: the boundscheck)
+        bc = args[end]
+        checked = !(length(args) > 2 && bc isa CGVal && isconstant(bc) && constant_value(bc) === false)
+        return get_field_dynamic(fc, x, idx, typ; checked)
     elseif f === Core.setfield!
         x, idx, v = args[1], args[2], args[3]
         T = x.typ
@@ -667,15 +670,17 @@ function isdefined_dynamic!(fc::FnCtx, x::CGVal, i::CGVal)
 end
 
 """
-    get_field_dynamic(fc, x, i, typ) -> CGVal
+    get_field_dynamic(fc, x, i, typ; checked=true) -> CGVal
 
 The field of `x` at the run-time index or name `i` (1-based; out of bounds a BoundsError, no
 field's name a FieldError): an element of the array of a large tuple; for a constant inline
 tuple of one element type, an element of the image's array of its elements
 (`tuple_elements_global!`); otherwise a branch on the index (`for_field_at!`; of a tuple of a
 known number of fields, found by its type at run time, `getfield_by_type`: each that field so).
+Not `checked` (where `@inbounds` reaches), an index into an inline value out of bounds is
+undefined, as natively: the last field here, or a trap.
 """
-function get_field_dynamic(fc::FnCtx, x::CGVal, i::CGVal, @nospecialize(typ))
+function get_field_dynamic(fc::FnCtx, x::CGVal, i::CGVal, @nospecialize(typ); checked::Bool=true)
     T = x.typ
     l = layout(fc, T)
     l.kind === Boxed && l.elements !== nothing && i.typ !== Symbol &&
@@ -691,7 +696,7 @@ function get_field_dynamic(fc::FnCtx, x::CGVal, i::CGVal, @nospecialize(typ))
     (T isa DataType && (isconcretetype(T) || (l.kind === Inline && is_inline_tuple(T))) && l.elements === nothing) ||
         unsupported("a field of ", T, " at an index not known at compile time")
     n = fieldcount(T)
-    idx = checked_field_index!(fc, x, i)
+    idx = checked || i.typ === Symbol || n == 0 ? checked_field_index!(fc, x, i) : index_value(fc, i)
     if isconstant(x) && T <: Tuple && l.kind === Inline && is_homogeneous_tuple(T) && n > MAX_FIELD_CHAIN &&
        layout(fc, fieldtype(T, 1)).kind !== Ghost
         ml = memory_layout(fc.cgm.types, fieldtype(T, 1))
@@ -730,7 +735,7 @@ function checked_field_index!(fc::FnCtx, x::CGVal, i::CGVal)
     return idx
 end
 
-# emit `f(k)` for the field `k` (of `n`) that the checked index `idx` is: a chain of ifs on
+# emit `f(k)` for the field `k` (of `n`) that the index `idx` is: a chain of ifs on
 # the index of up to `MAX_FIELD_CHAIN` fields, a `br_table` over it of more; the last field
 # otherwise
 function for_field_at!(f, fc::FnCtx, idx::CGVal, n::Int)
