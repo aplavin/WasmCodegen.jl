@@ -601,3 +601,23 @@ end
     end
     @test occursin("a memory reference of a type not known at compile time", report)
 end
+
+# `memorynew` of a memory type known only at run time (here `sizehint!` of each vector of a tuple
+# of six vector types, inlined where the vector is a `Vector` of unknown element type): an
+# unsupported construct, and not an error of the code generator (it took the type for a constant)
+function rb_sizehint_each(n::Int)
+    nt = (a=[1], b=[1.0], c=[:x], d=[1f0], e=[UInt8(1)], f=["s"])
+    foreach(v -> sizehint!(v, n; shrink = false), nt)
+    length(nt.a) + length(nt.f)
+end
+
+@testset "memorynew of a memory type not known at compile time" begin
+    report = try
+        WasmCodegen.compile(rb_sizehint_each, (Int,); config = test_config(optimize = nothing))
+        ""
+    catch e
+        e isa WasmCodegen.UnsupportedConstructs || rethrow()
+        sprint(showerror, e)
+    end
+    @test occursin("memorynew of a memory type not known at compile time", report)
+end

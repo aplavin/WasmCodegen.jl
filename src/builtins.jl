@@ -549,6 +549,8 @@ function emit_builtin!(fc::FnCtx, f::Core.Builtin, args::Vector{Any}, @nospecial
         emit!(fc.b, :i64_extend_i32_u)
         return pop_val!(fc, Int)
     elseif isdefined(Core, :memorynew) && f === getfield(Core, :memorynew)
+        (args[1] isa CGVal && isconstant(args[1])) ||
+            unsupported("memorynew of a memory type not known at compile time")
         return outlined_memorynew!(fc, constant_value(args[1]), args[2])
     elseif f === Core._apply_iterate
         return emit_apply_iterate!(fc, args, typ)
