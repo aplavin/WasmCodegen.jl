@@ -79,6 +79,11 @@ many(n::Int) = (s = string("a", n, "b", n + 1, "c", n + 2, "d", n + 3, "e", n + 
 # tuples and named tuples, shown in the context of their type (`show_delim_array`: an element
 # in the context of its field's type, of the context's `typeinfo` known only at run time)
 @noinline group_key(n::Int) = (; ix = (n, n + 1), id = n)
+# elements of more types than a call is split into, some in places of `Union` types: the tuple of
+# a named tuple of such fields, which is of no concrete type where it is shown (as `show` of the
+# named tuple shows it after its type)
+@noinline mixed_row(n::Int) = @NamedTuple{label::Symbol, pair::Union{Nothing,NTuple{2,Symbol}}, x::Float64, s::String, c::Char, k::Union{Nothing,Int}}(
+    (:A, isodd(n) ? nothing : (:R, :L), 1.5, "s", 'c', n > 2 ? n : nothing))
 function show_tuples(io::IO, n::Int)
     print(io, group_key(n), '\n')
     print(io, string((n, 2.5, "s")), '\n')
@@ -91,6 +96,12 @@ function show_tuples(io::IO, n::Int)
     show(IOContext(io, :compact => true), [(n, 1.0), (2, 3.0)]); println(io)
     show(io, [group_key(n), group_key(n + 1)]); println(io)
     show(io, ((n, 2), (; a = n, b = (3.0, "t")))); println(io)
+    show(io, Tuple(mixed_row(n))); println(io)
+    print(io, string("rows ", Tuple(mixed_row(n + 1)), " and ", Tuple(mixed_row(n + 2))), '\n')
+    show(io, (n, 1.5, "s", 'c', :t, 0x01)); println(io)
+    show(io, (n,)); println(io)
+    show(io, ()); println(io)
+    show(io, zip(1:n, "ab", (1.5, 2.5))); println(io)
 end
 show_tuples_wasm(n::Int) = (show_tuples(Core.stdout, n); Int32(0))
 

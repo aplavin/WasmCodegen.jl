@@ -101,10 +101,12 @@ let R = WasmCodegen.Runtime
                 print(io, ")")
             end
         end
-        function show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax(Int))
+        show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax(Int)) =
+            show_delim_iterated(io, itr, op, delim, cl, delim_one, i1, n)
+        function show_delim_iterated(io::IO, itr, op, delim, cl, delim_one, i1, n)
             print(io, op)
             if !show_circular(io, itr)
-                recur_io = IOContext(io, :SHOWN_SET => itr)
+                recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, itr))
                 y = iterate(itr)
                 first = true
                 i0 = i1-1
@@ -133,6 +135,33 @@ let R = WasmCodegen.Runtime
                 end
             end
             print(io, cl)
+        end
+        # (of a tuple, each element shown as the type of its place, one by one: in Base's loop, an
+        # element of a tuple of elements of different types is of all their types, and is shown by a
+        # dynamic call. Of 32 elements or more, Base's loop, as Base's functions of tuples have it)
+        show_delim_array(io::IO, itr::Any32, op, delim, cl, delim_one, i1=1, n=typemax(Int)) =
+            show_delim_iterated(io, itr, op, delim, cl, delim_one, i1, n)
+        function show_delim_array(io::IO, itr::Tuple, op, delim, cl, delim_one, i1=1, n=typemax(Int))
+            print(io, op)
+            if !show_circular(io, itr)
+                recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, itr))
+                typeinfo = get(io, :typeinfo, Any)
+                # the places shown: `n` from `i1`, as far as there are
+                stop = n > length(itr) - i1 ? length(itr) : i1 - 1 + n
+                show_delim_elements(io, recur_io, typeinfo, itr isa typeinfo <: Tuple, itr, 1, i1, stop, delim)
+                delim_one && i1 == stop && print(io, delim)
+            end
+            print(io, cl)
+        end
+        # the elements `rest` of a tuple from its place `k` on, those from `i1` to `stop` shown, in the
+        # context's `typeinfo`, or in its type at their place if `istuple`, the tuple being of it
+        show_delim_elements(io::IO, recur_io::IO, typeinfo, istuple, ::Tuple{}, k, i1, stop, delim) = nothing
+        function show_delim_elements(io::IO, recur_io::IO, typeinfo, istuple, rest::Tuple, k, i1, stop, delim)
+            if i1 <= k <= stop
+                k > i1 && (print(io, delim); print(io, ' '))
+                show(IOContext(recur_io, Pair{Symbol,Any}(:typeinfo, istuple ? fieldtype(typeinfo, k) : typeinfo)), first(rest))
+            end
+            show_delim_elements(io, recur_io, typeinfo, istuple, tail(rest), k + 1, i1, stop, delim)
         end
         # (a set is no tuple: `itr isa typeinfo <: Tuple` never holds, and each element is shown
         # in the context's `typeinfo`)
