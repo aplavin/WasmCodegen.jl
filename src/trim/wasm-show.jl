@@ -163,6 +163,36 @@ let R = WasmCodegen.Runtime
             end
             show_delim_elements(io, recur_io, typeinfo, istuple, tail(rest), k + 1, i1, stop, delim)
         end
+        # (Base's `show` of an object whose type has no `show` of its own, for the object's own type:
+        # each field shown as the type of its field, one by one, and the bytes of a primitive type
+        # by its value. Base's has the object as `Any` (`@nospecialize`, `inferencebarrier`), its
+        # fields read by reflection at run time)
+        show(io::IO, x) = show_default(io, x)
+        show_default(io::IO, x) = _show_default(io, x)
+        function _show_default(io::IO, x)
+            t = typeof(x)
+            show(io, t)
+            print(io, '(')
+            if fieldcount(t) != 0 || sizeof(x) == 0
+                if !show_circular(io, x)
+                    recur_io = IOContext(io, Pair{Symbol,Any}(:SHOWN_SET, x), Pair{Symbol,Any}(:typeinfo, Any))
+                    show_default_fields(io, recur_io, x)
+                end
+            else
+                # (the bytes from the last, as Base prints them)
+                print(io, "0x")
+                bytes = reinterpret(NTuple{sizeof(x),UInt8}, x)
+                for i in sizeof(x):-1:1
+                    print(io, string(bytes[i], base = 16, pad = 2))
+                end
+            end
+            print(io, ')')
+        end
+        @generated function show_default_fields(io::IO, recur_io::IO, x)
+            n = fieldcount(x)
+            Expr(:block, (:(isdefined(x, $i) ? show(recur_io, getfield(x, $i)) : print(io, undef_ref_str);
+                            $(i < n ? :(print(io, ", ")) : nothing)) for i in 1:n)..., nothing)
+        end
         # (a set is no tuple: `itr isa typeinfo <: Tuple` never holds, and each element is shown
         # in the context's `typeinfo`)
         function show_delim_array(io::IO, itr::AbstractSet, op, delim, cl, delim_one, i1=1, n=typemax(Int))

@@ -13,6 +13,18 @@ pv_f() = 1
 end
 @eval Main using .PrintVisible
 
+# types without a `show` of their own, visible from Main (their names print alike natively and as
+# juliac prints types): `show_structs`
+@eval Main module PrintStructs
+export PSLabel, PSMixed, PSHolder, PSPartial, PS32
+struct PSLabel; label::Symbol; end
+struct PSMixed; n::Int; s::String; x::Float64; c::Char; k::Union{Nothing,Int}; label::PSLabel; end
+struct PSHolder; items::Vector{PSLabel}; first::PSMixed; end
+mutable struct PSPartial; a::Int; b::String; PSPartial(a) = new(a); end
+primitive type PS32 32 end
+end
+@eval Main using .PrintStructs
+
 module PrintingTests
 
 using Test
@@ -105,6 +117,22 @@ function show_tuples(io::IO, n::Int)
 end
 show_tuples_wasm(n::Int) = (show_tuples(Core.stdout, n); Int32(0))
 
+# objects of types without a `show` of their own (`_show_default`): of fields of several types,
+# one of a `Union` type, nested, undefined, in vectors, named tuples and messages; of a primitive type
+function show_structs(io::IO, n::Int)
+    label = Main.PSLabel(n > 1 ? :I : :Q)
+    mixed = Main.PSMixed(n, "s", 1.5, 'c', n > 1 ? n : nothing, label)
+    show(io, label); println(io)
+    print(io, mixed, '\n')
+    show(io, Main.PSHolder([label, Main.PSLabel(:V)], mixed)); println(io)
+    show(io, Main.PSPartial(n)); println(io)
+    show(io, [label, Main.PSLabel(:U)]); println(io)
+    show(io, (; IF = n, product = label)); println(io)
+    print(io, string("no data of ", label, " in IF ", n), '\n')
+    show(io, reinterpret(Main.PS32, (UInt8(n), 0x02, 0xab, 0x0c))); println(io)
+end
+show_structs_wasm(n::Int) = (show_structs(Core.stdout, n); Int32(0))
+
 # the text of a caught exception whose message shows a named tuple
 @noinline check_group(n::Int) = n > 0 ? throw(ArgumentError(string("no group ", group_key(n)))) : n
 function group_error_text(n::Int)
@@ -125,6 +153,7 @@ for i in 1:length(FUNCS); REFS[(:func_shown, i)] = func_shown(i); REFS[(:func_pr
 for n in (1, 2); REFS[(:show_typeinfo, n)] = sprint(show_typeinfo, n); end
 REFS[(:many, 3)] = many(3)
 for n in (1, 2); REFS[(:show_tuples, n)] = sprint(show_tuples, n); end
+for n in (1, 2); REFS[(:show_structs, n)] = sprint(show_structs, n); end
 REFS[(:group_error_text, 3)] = group_error_text(3) * "\n"
 # (an invalid value of an enum: Base prefixes its module)
 const INVALID = reinterpret(Fruit, Int32(17))
