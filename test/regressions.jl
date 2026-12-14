@@ -621,3 +621,14 @@ end
     end
     @test occursin("memorynew of a memory type not known at compile time", report)
 end
+
+# a comprehension of three levels over a tuple of two types, with a call that may throw: values
+# defined on some paths only, undefined statements of the structured code, which are of their
+# statements' types (not read; a conversion of the structurizer's `Any` read them)
+rg_maythrow(k) = k > 100 ? error("big") : k
+rg_nested(n::Int) = sum([rg_maythrow(k) + g for l in (1, nothing) for k in 1:n for g in (1, 2)])
+
+@testset "undefined statements of a type other than the structurizer's" begin
+    @wtest rg_nested(3)
+    @wtest rg_nested(0)
+end

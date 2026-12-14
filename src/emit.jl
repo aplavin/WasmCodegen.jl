@@ -1091,6 +1091,10 @@ function emit_stmt!(fc::FnCtx, @nospecialize(stmt), @nospecialize(typ))
         return emit_pi!(fc, operand(fc, stmt.val), typ)
     elseif stmt === nothing
         return nothing
+    elseif stmt isa IRStructurizer.Undef
+        # an undefined value (never read): of the statement's type, as the structurizer's own
+        # type of it may be wider (`Any`), and a conversion of it would read it
+        return undef_val(fc, typ)
     elseif stmt isa Core.GotoNode || stmt isa Core.GotoIfNot || stmt isa Core.PhiNode
         unsupported("unstructured control flow (", typeof(stmt), ")")
     elseif stmt isa Core.EnterNode || stmt isa Core.PhiCNode
