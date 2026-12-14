@@ -403,11 +403,11 @@ function emit_objectid!(fc::FnCtx, x::CGVal)
         call!(fc.b, objectid_any_func!(fc.cgm))
         return pop_val!(fc, UInt64)
     end
-    h(fc) = const_value(fc, UInt64(reinterpret(UInt32, getfield(T, :hash))))
-    layout(fc, T).kind === Boxed || return immut_id!(fc, x, T, h(fc))
+    h = UInt64(reinterpret(UInt32, getfield(T, :hash)))
+    layout(fc, T).kind === Boxed || return immut_id!(fc, x, T, const_value(fc, h))
     # an immutable object (which may refer to others of its type): by a helper per type
-    return call_outlined!(fc, (:objectid, T), () -> "objectid_" * typename_str(T), CGVal[x], UInt64,
-                          (hfc, a) -> immut_id!(hfc, a[1], T, h(hfc)))
+    return call_outlined!(fc, (:objectid, T), "objectid_" * typename_str(T), CGVal[x], UInt64,
+                          (hfc, a) -> immut_id!(hfc, a[1], a[1].typ, const_value(hfc, h)))
 end
 
 # `immut_id_(T, x, h)`: the id of the immutable value `x`, from `h`: of its bits where it has
