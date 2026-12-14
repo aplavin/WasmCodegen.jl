@@ -247,12 +247,13 @@ end
 """
 Binaryen's options keeping the functions of methods declared `@noinline` out of their callers,
 as natively (Binaryen otherwise inlines, among others, every function with one caller): a
-`--no-inline=NAME` per function, before the optimization passes. A pattern without a wildcard
-`*` matches its name only, and names of method instances' functions have none (`function_name`).
+`--no-inline` of the pattern of their names, which end in `NOINLINE_SUFFIX` (`function_name`),
+before the optimization passes. (One pattern: Binaryen marks the functions a pattern matches
+in a pass over all functions, per pattern.)
 """
 no_inline_options(cgm::CGModule) =
-    ["--no-inline=" * info.func.name for info in values(cgm.funcs)
-     if info.mi.def isa Method && CC.is_declared_noinline(info.mi.def)]
+    any(info -> endswith(info.func.name, NOINLINE_SUFFIX), values(cgm.funcs)) ?
+        ["--no-inline=*" * NOINLINE_SUFFIX] : String[]
 
 # with `config.progress`, a line on stderr: the phase, what it did, the time since `t` (`time_ns()`)
 function progress(config::Config, phase::String, t::UInt64, what...; note::String="")

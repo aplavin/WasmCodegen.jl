@@ -39,11 +39,18 @@ function type_has_unique_rep(@nospecialize t)
     return t isa DataType && t.name !== Tuple.name && all(type_has_unique_rep, t.parameters)
 end
 
+# a readable name for the function of `mi`: its method's name (of the characters `A-Za-z0-9_!`)
+# and a number, then `NOINLINE_SUFFIX` where the method is declared `@noinline` (`no_inline_options`)
 function function_name(cgm::CGModule, mi::Core.MethodInstance)
     m = mi.def
     base = m isa Method ? string(m.name) : "toplevel"
-    return string(replace(base, r"[^A-Za-z0-9_!]" => "_"), "_", length(cgm.mod.funcs) + 1)
+    noinline = m isa Method && CC.is_declared_noinline(m)
+    return string(replace(base, r"[^A-Za-z0-9_!]" => "_"), "_", length(cgm.mod.funcs) + 1,
+                  noinline ? NOINLINE_SUFFIX : "")
 end
+
+"The end of the names of the functions of methods declared `@noinline`, and of no other function's."
+const NOINLINE_SUFFIX = ".noinline"
 
 """
     get_function!(cgm, mi) -> FuncInfo

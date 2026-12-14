@@ -10,7 +10,7 @@ noinline_caller(x::Int) = noinline_callee(x) + 1
         close(io)
         read(`$(WasmCodegen.Binaryen_jll.wasmdis()) $path`, String)
     end
-    @test occursin(r"\(func \$noinline_callee_\d+ ", text)
-    @test occursin(r"\(call \$noinline_callee_\d+\n", text)
+    @test occursin(r"\(func \$noinline_callee_\d+\.noinline ", text)
+    @test occursin(r"\(call \$noinline_callee_\d+\.noinline\n", text)
     @test wasm_run(c, "noinline_caller", 5; rettype = Int) == 41
 end
