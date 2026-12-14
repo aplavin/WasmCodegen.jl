@@ -461,4 +461,18 @@ at_table(i::Int) = (AT_TABLE[]::NTuple{40,Int})[i]
     end
 end
 
+# a named tuple of an element of a small union (`(; x = i, y = nothing_or_nt)`): its type is made
+# at run time, `NamedTuple{names, typeof(t)}`, of one of the concrete types of the tuple's, which
+# inference bounds (`Type{NamedTuple{names, T}} where T<:Tuple{Int, Union{…}, Float64}`)
+at_pick(i::Int) = isodd(i) ? nothing : (; a = i, b = i > 2)
+@noinline at_union_nt(i::Int) = (; x = i, y = at_pick(i), z = 1.5)
+at_union_nt_use(i::Int) = (nt = at_union_nt(i); (nt.x, nt.y === nothing, nt.y isa NamedTuple && nt.y.b,
+                                                 typeof(nt) === @NamedTuple{x::Int, y::Nothing, z::Float64}))
+
+@testset "named tuples of elements of small unions" begin
+    for i in 1:4
+        @wtest at_union_nt_use(i)
+    end
+end
+
 end

@@ -1187,16 +1187,43 @@ function emit_apply_type!(fc::FnCtx, args::Vector{Any}, @nospecialize(typ))
            cands=IdDict{Any,Vector{Any}}())
     end
     # (the types inference says it gives are the module's, as types code names are)
-    for S in (typ isa Union ? Base.uniontypes(typ) : Any[typ])
-        S isa DataType && S.name === Type.body.name || continue
-        X = S.parameters[1]
-        X isa DataType && !Base.has_free_typevars(X) && object_global!(cgm.image, X)
+    for S in (typ isa Union ? Base.uniontypes(typ) : Any[typ]), X in applied_types(S)
+        object_global!(cgm.image, X)
     end
     for a in args[2:end]
         push_val!(fc, convert_repr(fc, a, Any))
     end
     call!(fc.b, h.func)
     return convert_repr(fc, pop_val!(fc, Any), typ)
+end
+
+"""
+    applied_types(S) -> Vector{Any}
+
+The types a type object of type `S` (`Type{X}`, inference's type of `Core.apply_type`) may be:
+`X`, of no free type variables; or, `S` being `Type{X} where v` of variables each bounded by a
+tuple type of elements of small unions (`is_union_tuple`, as the type of a tuple of such
+elements is, `typeof((i, nothing_or_x))`), `X` of each concrete tuple type of each
+(`tuple_combinations`), as many as a value of the union tuple may have. Otherwise none.
+"""
+function applied_types(@nospecialize S)
+    vars = TypeVar[]
+    B = S
+    while B isa UnionAll
+        push!(vars, B.var)
+        B = B.body
+    end
+    (B isa DataType && B.name === Type.body.name) || return Any[]
+    X = B.parameters[1]
+    choices = Any[]
+    for v in vars
+        v.lb === Union{} && is_union_tuple(v.ub) || return Any[]
+        push!(choices, tuple_combinations(v.ub))
+    end
+    prod(length, choices; init = 1) <= MAX_TUPLE_COMBINATIONS || return Any[]
+    W = foldr(UnionAll, vars; init = X)
+    Y = Any[isempty(c) ? X : W{c...} for c in Iterators.product(choices...)]
+    return filter(T -> T isa DataType && !Base.has_free_typevars(T), Y)
 end
 
 # the instantiations of each `W` of `jl_apply_type_<W>` among the module's types, with the
