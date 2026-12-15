@@ -1,13 +1,14 @@
 # LAPACK, for what LinearAlgebra's factorizations call: LU (`getrf`, `getrs`, `getri`),
-# Cholesky (`potrf`, `potrs`), Bunch-Kaufman (`sytrf`, `sytrs` and their rook variants), QR,
-# SVD and symmetric eigenvalues, triangular solves (`trtrs`) and copies (`lacpy`), on real
-# elements, with unblocked algorithms over the BLAS kernels (`blas.jl`). Outputs (`info`,
+# Cholesky (`potrf`, `potrs`), QR and the least squares of `\`, symmetric and Hermitian
+# eigenvalues (`syevr`, `heevr`), triangular solves (`trtrs`) and copies (`lacpy`), on real
+# and complex elements; Bunch-Kaufman (`sytrf`, `sytrs` and their rook variants) and SVD on
+# real ones; with unblocked algorithms over the BLAS kernels (`blas.jl`). Outputs (`info`,
 # pivots) are written through their arguments. Results can differ from an optimized
 # LAPACK's in their last bits.
 
 module LAPACK
 
-using ..BLAS: ArrayArg, ld, st!, elem, setelem!, notrans, isupper, trsm!, norm2
+using ..BLAS: ArrayArg, ld, st!, elem, setelem!, herelem, notrans, isupper, trsm!, elements_norm, abs1
 
 setinfo!(info, v::Int) = st!(info, 1, v)
 
@@ -23,10 +24,10 @@ end
 function getrf!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, ipiv::ArrayArg{Int}, info) where {T}
     inf = 0
     for j in 1:min(m, n)
-        # the pivot: the first element of largest absolute value in the column
-        p, big = j, abs(elem(A, lda, j, j))
+        # the pivot: the first element of largest `abs1` in the column
+        p, big = j, abs1(elem(A, lda, j, j))
         for i in j+1:m
-            a = abs(elem(A, lda, i, j))
+            a = abs1(elem(A, lda, i, j))
             a > big && (p = i; big = a)
         end
         st!(ipiv, j, p)
@@ -50,7 +51,7 @@ function getrf!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, ipiv::ArrayArg{Int}, i
     setinfo!(info, inf)
 end
 
-"`getrs`: solve A X = B (or Aᵀ X = B) with the factors of `getrf`, X overwriting B."
+"`getrs`: solve op(A) X = B with the factors of `getrf`, X overwriting B."
 function getrs!(trans::UInt8, n::Int, nrhs::Int, A::ArrayArg{T}, lda::Int, ipiv::ArrayArg{Int},
                 B::ArrayArg{T}, ldb::Int, info) where {T}
     setinfo!(info, 0)
@@ -64,8 +65,8 @@ function getrs!(trans::UInt8, n::Int, nrhs::Int, A::ArrayArg{T}, lda::Int, ipiv:
         trsm!(U8('L'), U8('L'), U8('N'), U8('U'), n, nrhs, one(T), A, lda, B, ldb)
         trsm!(U8('L'), U8('U'), U8('N'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
     else
-        trsm!(U8('L'), U8('U'), U8('T'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
-        trsm!(U8('L'), U8('L'), U8('T'), U8('U'), n, nrhs, one(T), A, lda, B, ldb)
+        trsm!(U8('L'), U8('U'), trans, U8('N'), n, nrhs, one(T), A, lda, B, ldb)
+        trsm!(U8('L'), U8('L'), trans, U8('U'), n, nrhs, one(T), A, lda, B, ldb)
         for i in n:-1:1
             p = ld(ipiv, i)
             p != i && swaprows!(B, ldb, i, p, nrhs)
@@ -99,7 +100,7 @@ function getri!(n::Int, A::ArrayArg{T}, lda::Int, ipiv::ArrayArg{Int}, work::Arr
     setinfo!(info, 0)
 end
 
-"`potrf`: the Cholesky factor (A = UᵀU or L Lᵀ) in the `uplo` triangle; `info` > 0 at the
+"`potrf`: the Cholesky factor (A = UᴴU or L Lᴴ) in the `uplo` triangle; `info` > 0 at the
 first pivot that is not positive. (A NaN one is not reported, as OpenBLAS's, which Julia
 runs natively, does not: the factor has NaNs from there on. The reference LAPACK reports it.)"
 function potrf!(uplo::UInt8, n::Int, A::ArrayArg{T}, lda::Int, info) where {T}
@@ -107,21 +108,21 @@ function potrf!(uplo::UInt8, n::Int, A::ArrayArg{T}, lda::Int, info) where {T}
     # (the factor's element (k, j) of the stored triangle)
     f(k, j) = up ? elem(A, lda, k, j) : elem(A, lda, j, k)
     for j in 1:n
-        s = elem(A, lda, j, j)
+        s = real(elem(A, lda, j, j))
         for k in 1:j-1
-            s -= f(k, j)^2
+            s -= abs2(f(k, j))
         end
         if s <= 0
-            setelem!(A, lda, j, j, s)
+            setelem!(A, lda, j, j, T(s))
             setinfo!(info, j)
             return
         end
         d = sqrt(s)
-        setelem!(A, lda, j, j, d)
+        setelem!(A, lda, j, j, T(d))
         for i in j+1:n
             t = up ? elem(A, lda, j, i) : elem(A, lda, i, j)
             for k in 1:j-1
-                t -= f(k, j) * f(k, i)
+                t -= conj(f(k, j)) * f(k, i)
             end
             up ? setelem!(A, lda, j, i, t / d) : setelem!(A, lda, i, j, t / d)
         end
@@ -135,11 +136,11 @@ function potrs!(uplo::UInt8, n::Int, nrhs::Int, A::ArrayArg{T}, lda::Int, B::Arr
     setinfo!(info, 0)
     U8 = UInt8
     if isupper(uplo)
-        trsm!(U8('L'), U8('U'), U8('T'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
+        trsm!(U8('L'), U8('U'), U8('C'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
         trsm!(U8('L'), U8('U'), U8('N'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
     else
         trsm!(U8('L'), U8('L'), U8('N'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
-        trsm!(U8('L'), U8('L'), U8('T'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
+        trsm!(U8('L'), U8('L'), U8('C'), U8('N'), n, nrhs, one(T), A, lda, B, ldb)
     end
 end
 
@@ -171,19 +172,20 @@ end
 ## QR
 
 # a Householder reflector for the `n` values `alpha` and `x[k]` = A[i(k), j(k)] (k = 1:n-1):
-# (beta, tau) with H [alpha; x] = [beta; 0], H = I - tau [1; v] [1; v]ᵀ, x overwritten by v
+# (beta, tau) with Hᴴ [alpha; x] = [beta; 0], beta real, H = I - tau [1; v] [1; v]ᴴ, x
+# overwritten by v
 function larfg!(n::Int, alpha::T, A, lda::Int, i, j) where {T}
-    n <= 1 && return alpha, zero(T)
     x(k) = elem(A, lda, i(k), j(k))
     scalx!(f) = for k in 1:n-1
         setelem!(A, lda, i(k), j(k), f * x(k))
     end
-    xnorm = norm2(x, T, n - 1)
-    xnorm == 0 && return alpha, zero(T)
-    beta = -copysign(hypot(alpha, xnorm), alpha)
+    xnorm = elements_norm(x, T, n - 1)
+    xnorm == 0 && imag(alpha) == 0 && return alpha, zero(T)
+    beta = -copysign(hypot(real(alpha), imag(alpha), xnorm), real(alpha))
     # a beta too small for 1 / (alpha - beta): the values scaled up first, beta back down after
     # (`dlarfg`'s)
-    safmin = floatmin(T) / (eps(T) / 2)
+    R = real(T)
+    safmin = floatmin(R) / (eps(R) / 2)
     knt = 0
     if abs(beta) < safmin
         while true
@@ -193,25 +195,25 @@ function larfg!(n::Int, alpha::T, A, lda::Int, i, j) where {T}
             alpha *= inv(safmin)
             (abs(beta) < safmin && knt < 20) || break
         end
-        xnorm = norm2(x, T, n - 1)
-        beta = -copysign(hypot(alpha, xnorm), alpha)
+        xnorm = elements_norm(x, T, n - 1)
+        beta = -copysign(hypot(real(alpha), imag(alpha), xnorm), real(alpha))
     end
     tau = (beta - alpha) / beta
     scalx!(one(T) / (alpha - beta))
     for _ in 1:knt
         beta *= safmin
     end
-    return beta, tau
+    return T(beta), tau
 end
 
-# C[r0:r1, c0:c1] := (I - tau v vᵀ) C[...] where v = [1; V[i+1:i+len-1, j]] (rows of C from
+# C[r0:r1, c0:c1] := (I - tau v vᴴ) C[...] where v = [1; V[i+1:i+len-1, j]] (rows of C from
 # r0), the reflector of column `j` of the factor `V` from row `i`
 function reflect_left!(C, ldc::Int, r0::Int, r1::Int, c0::Int, c1::Int, tau::T, V, ldv::Int, i::Int, j::Int) where {T}
     tau == 0 && return
     for c in c0:c1
         w = elem(C, ldc, r0, c)
         for q in 1:r1-r0
-            w += elem(V, ldv, i + q, j) * elem(C, ldc, r0 + q, c)
+            w += conj(elem(V, ldv, i + q, j)) * elem(C, ldc, r0 + q, c)
         end
         w *= tau
         setelem!(C, ldc, r0, c, elem(C, ldc, r0, c) - w)
@@ -221,7 +223,7 @@ function reflect_left!(C, ldc::Int, r0::Int, r1::Int, c0::Int, c1::Int, tau::T, 
     end
 end
 
-# C[r0:r1, c0:c1] := C[...] (I - tau v vᵀ), v = [1; V[i+1:i+len-1, j]] over the columns from c0
+# C[r0:r1, c0:c1] := C[...] (I - tau v vᴴ), v = [1; V[i+1:i+len-1, j]] over the columns from c0
 function reflect_right!(C, ldc::Int, r0::Int, r1::Int, c0::Int, c1::Int, tau::T, V, ldv::Int, i::Int, j::Int) where {T}
     tau == 0 && return
     for r in r0:r1
@@ -232,7 +234,7 @@ function reflect_right!(C, ldc::Int, r0::Int, r1::Int, c0::Int, c1::Int, tau::T,
         w *= tau
         setelem!(C, ldc, r, c0, elem(C, ldc, r, c0) - w)
         for q in 1:c1-c0
-            setelem!(C, ldc, r, c0 + q, elem(C, ldc, r, c0 + q) - w * elem(V, ldv, i + q, j))
+            setelem!(C, ldc, r, c0 + q, elem(C, ldc, r, c0 + q) - w * conj(elem(V, ldv, i + q, j)))
         end
     end
 end
@@ -247,9 +249,12 @@ end
 
 # the 2-norm of A[i0:m, j]
 colnorm(A::ArrayArg{T}, lda::Int, i0::Int, m::Int, j::Int) where {T} =
-    norm2(k -> elem(A, lda, i0 + k - 1, j), T, m - i0 + 1)
+    elements_norm(k -> elem(A, lda, i0 + k - 1, j), T, m - i0 + 1)
 
 "`geqp3`: A P = Q R with column pivoting (`dlaqp2`'s), the columns marked in `jpvt` first."
+# (of complex elements, with a real workspace, not needed here)
+geqp3!(m::Int, n::Int, A::ArrayArg{<:Complex}, lda::Int, jpvt::ArrayArg{Int}, tau::ArrayArg, work::ArrayArg,
+       lwork::Int, rwork::ArrayArg{<:Real}, info) = geqp3!(m, n, A, lda, jpvt, tau, work, lwork, info)
 function geqp3!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, jpvt::ArrayArg{Int}, tau::ArrayArg{T},
                 work::ArrayArg{T}, lwork::Int, info) where {T}
     setinfo!(info, 0)
@@ -273,12 +278,13 @@ function geqp3!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, jpvt::ArrayArg{Int}, t
             st!(jpvt, j, j)
         end
     end
-    vn1 = zeros(T, n)
-    vn2 = zeros(T, n)
+    R = real(T)
+    vn1 = zeros(R, n)
+    vn2 = zeros(R, n)
     for j in nfxd+1:n
         vn1[j] = vn2[j] = colnorm(A, lda, 1, m, j)
     end
-    tol3z = sqrt(eps(T))
+    tol3z = sqrt(eps(R))
     for i in 1:min(m, n)
         if i > nfxd
             # the free column of largest remaining norm
@@ -295,13 +301,14 @@ function geqp3!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, jpvt::ArrayArg{Int}, t
         beta, t = larfg!(m - i + 1, elem(A, lda, i, i), A, lda, k -> i + k, k -> i)
         setelem!(A, lda, i, i, beta)
         st!(tau, i, t)
-        i < n && reflect_left!(A, lda, i, m, i + 1, n, t, A, lda, i, i)
+        # (Hᴴ applied)
+        i < n && reflect_left!(A, lda, i, m, i + 1, n, conj(t), A, lda, i, i)
         # the norms of the rest of the free columns, recomputed where cancellation lost them
         for j in max(i, nfxd)+1:n
             vn1[j] == 0 && continue
-            temp = max(one(T) - (abs(elem(A, lda, i, j)) / vn1[j])^2, zero(T))
+            temp = max(one(R) - (abs(elem(A, lda, i, j)) / vn1[j])^2, zero(R))
             if temp * (vn1[j] / vn2[j])^2 <= tol3z
-                vn1[j] = vn2[j] = i < m ? colnorm(A, lda, i + 1, m, j) : zero(T)
+                vn1[j] = vn2[j] = i < m ? colnorm(A, lda, i + 1, m, j) : zero(R)
             else
                 vn1[j] *= sqrt(temp)
             end
@@ -312,7 +319,7 @@ end
 # the order of applying k reflectors H(1)...H(k): forward for Qᵀ C and C Q
 reflector_order(left::Bool, notran::Bool, k::Int) = (left != notran) ? (1:k) : (k:-1:1)
 
-"`ormqr`: C := Q C, Qᵀ C, C Q or C Qᵀ, Q from the reflectors of `geqrf`/`geqp3` in A."
+"`ormqr` (`unmqr`): C := Q C, Qᴴ C, C Q or C Qᴴ, Q from the reflectors of `geqrf`/`geqp3` in A."
 function ormqr!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, A::ArrayArg{T}, lda::Int,
                 tau::ArrayArg{T}, C::ArrayArg{T}, ldc::Int, work::ArrayArg{T}, lwork::Int, info) where {T}
     setinfo!(info, 0)
@@ -322,13 +329,14 @@ function ormqr!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, A::ArrayArg{T
         return
     end
     for i in reflector_order(left, notrans(trans), k)
-        t = ld(tau, i)
+        t = notrans(trans) ? ld(tau, i) : conj(ld(tau, i))
         left ? reflect_left!(C, ldc, i, m, 1, n, t, A, lda, i, i) :
                reflect_right!(C, ldc, 1, m, i, n, t, A, lda, i, i)
     end
 end
 
-"`tzrzf`: the upper trapezoidal m×n A (m ≤ n) to [R 0] Z, Z's reflectors in A's last n-m columns."
+"`tzrzf`: the upper trapezoidal m×n A (m ≤ n) to [R 0] Z, Z's reflectors in A's last n-m columns
+(`zlatrz`'s: those of the conjugated rows, their taus conjugated)."
 function tzrzf!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, tau::ArrayArg{T}, work::ArrayArg{T},
                 lwork::Int, info) where {T}
     setinfo!(info, 0)
@@ -344,11 +352,14 @@ function tzrzf!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, tau::ArrayArg{T}, work
     end
     l = n - m
     for i in m:-1:1
-        # annihilate A[i, n-l+1:n] against A[i, i]
-        beta, t = larfg!(l + 1, elem(A, lda, i, i), A, lda, k -> i, k -> n - l + k)
-        setelem!(A, lda, i, i, beta)
-        st!(tau, i, t)
-        # A[1:i-1, i:n] := A[...] H(i) (H(i) acts on column i and the last l)
+        # annihilate conj(A[i, n-l+1:n]) against conj(A[i, i])
+        for q in 1:l
+            setelem!(A, lda, i, n - l + q, conj(elem(A, lda, i, n - l + q)))
+        end
+        beta, t = larfg!(l + 1, conj(elem(A, lda, i, i)), A, lda, k -> i, k -> n - l + k)
+        setelem!(A, lda, i, i, conj(beta))
+        st!(tau, i, conj(t))
+        # A[1:i-1, i:n] := A[...] (I - t v vᴴ), on column i and the last l
         t == 0 && continue
         for r in 1:i-1
             w = elem(A, lda, r, i)
@@ -358,13 +369,13 @@ function tzrzf!(m::Int, n::Int, A::ArrayArg{T}, lda::Int, tau::ArrayArg{T}, work
             w *= t
             setelem!(A, lda, r, i, elem(A, lda, r, i) - w)
             for q in 1:l
-                setelem!(A, lda, r, n - l + q, elem(A, lda, r, n - l + q) - w * elem(A, lda, i, n - l + q))
+                setelem!(A, lda, r, n - l + q, elem(A, lda, r, n - l + q) - w * conj(elem(A, lda, i, n - l + q)))
             end
         end
     end
 end
 
-"`ormrz`: C := Z C, Zᵀ C, C Z or C Zᵀ, Z from the reflectors of `tzrzf` (`l` columns each)."
+"`ormrz` (`unmrz`): C := Z C, Zᴴ C, C Z or C Zᴴ, Z from the reflectors of `tzrzf` (`l` columns each)."
 function ormrz!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, l::Int, A::ArrayArg{T}, lda::Int,
                 tau::ArrayArg{T}, C::ArrayArg{T}, ldc::Int, work::ArrayArg{T}, lwork::Int, info) where {T}
     setinfo!(info, 0)
@@ -376,7 +387,7 @@ function ormrz!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, l::Int, A::Ar
     nq = left ? m : n
     ja = nq - l + 1
     for i in reflector_order(left, notrans(trans), k)
-        t = ld(tau, i)
+        t = notrans(trans) ? ld(tau, i) : conj(ld(tau, i))
         t == 0 && continue
         v(q) = elem(A, lda, i, ja + q - 1)
         if left
@@ -384,7 +395,7 @@ function ormrz!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, l::Int, A::Ar
             for c in 1:n
                 w = elem(C, ldc, i, c)
                 for q in 1:l
-                    w += v(q) * elem(C, ldc, m - l + q, c)
+                    w += conj(v(q)) * elem(C, ldc, m - l + q, c)
                 end
                 w *= t
                 setelem!(C, ldc, i, c, elem(C, ldc, i, c) - w)
@@ -402,115 +413,79 @@ function ormrz!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, l::Int, A::Ar
                 w *= t
                 setelem!(C, ldc, r, i, elem(C, ldc, r, i) - w)
                 for q in 1:l
-                    setelem!(C, ldc, r, n - l + q, elem(C, ldc, r, n - l + q) - w * v(q))
+                    setelem!(C, ldc, r, n - l + q, elem(C, ldc, r, n - l + q) - w * conj(v(q)))
                 end
             end
         end
     end
 end
 
-"`laic1`: one step of incremental condition estimation (LAPACK's `dlaic1`, case for case):
-the largest (job 1) or smallest (job 2) singular value of [L 0; wᵀ gamma] from `sest` of L."
-function laic1!(job::Int, j::Int, X::ArrayArg{T}, sest::T, W::ArrayArg{T}, gamma::T,
-                sestpr_out, s_out, c_out) where {T}
-    epsl = eps(T) / 2
+"`laic1`: one step of incremental condition estimation (LAPACK's `zlaic1`, case for case, of
+which `dlaic1` is the real case): the largest (job 1) or smallest (job 2) singular value of
+[L 0; wᴴ gamma] from `sest` of L."
+function laic1!(job::Int, j::Int, X::ArrayArg{T}, sest::R, W::ArrayArg{T}, gamma::T,
+                sestpr_out, s_out, c_out) where {R, T<:Union{R,Complex{R}}}
+    epsl = eps(R) / 2
     alpha = zero(T)
     for k in 1:j
-        alpha += ld(X, k) * ld(W, k)
+        alpha += conj(ld(X, k)) * ld(W, k)
     end
     absalp, absgam, absest = abs(alpha), abs(gamma), abs(sest)
-    one_, half, two, four = one(T), T(0.5), T(2), T(4)
-    s = c = sestpr = zero(T)
-    if job == 1
+    # (s, c) scaled to unit norm, and the estimate
+    unit(s, c, sestpr) = (len = sqrt(abs2(s) + abs2(c)); (s / len, c / len, sestpr))
+    s, c, sestpr = if job == 1
         if sest == 0
             s1 = max(absgam, absalp)
-            if s1 == 0
-                s, c, sestpr = zero(T), one_, zero(T)
-            else
-                s, c = alpha / s1, gamma / s1
-                tmp = sqrt(s * s + c * c)
-                s, c, sestpr = s / tmp, c / tmp, s1 * tmp
-            end
+            s1 == 0 ? (zero(T), one(T), zero(R)) :
+                (tmp = sqrt(abs2(alpha / s1) + abs2(gamma / s1)); (alpha / s1 / tmp, gamma / s1 / tmp, s1 * tmp))
         elseif absgam <= epsl * absest
-            s, c = one_, zero(T)
             tmp = max(absest, absalp)
-            s1, s2 = absest / tmp, absalp / tmp
-            sestpr = tmp * sqrt(s1 * s1 + s2 * s2)
+            (one(T), zero(T), tmp * sqrt((absest / tmp)^2 + (absalp / tmp)^2))
         elseif absalp <= epsl * absest
-            s1, s2 = absgam, absest
-            s1 <= s2 ? ((s, c, sestpr) = (one_, zero(T), s2)) : ((s, c, sestpr) = (zero(T), one_, s1))
+            absgam <= absest ? (one(T), zero(T), absest) : (zero(T), one(T), absgam)
         elseif absest <= epsl * absalp || absest <= epsl * absgam
-            s1, s2 = absgam, absalp
-            if s1 <= s2
-                tmp = s1 / s2
-                s = sqrt(one_ + tmp * tmp)
-                sestpr = s2 * s
-                c = (gamma / s2) / s
-                s = copysign(one_, alpha) / s
-            else
-                tmp = s2 / s1
-                c = sqrt(one_ + tmp * tmp)
-                sestpr = s1 * c
-                s = (alpha / s1) / c
-                c = copysign(one_, gamma) / c
-            end
+            s1 = max(absgam, absalp)
+            scl = sqrt(one(R) + (min(absgam, absalp) / s1)^2)
+            ((alpha / s1) / scl, (gamma / s1) / scl, s1 * scl)
         else
-            zeta1, zeta2 = alpha / absest, gamma / absest
-            b = (one_ - zeta1 * zeta1 - zeta2 * zeta2) * half
-            c = zeta1 * zeta1
-            t = b > 0 ? c / (b + sqrt(b * b + c)) : sqrt(b * b + c) - b
-            sine, cosine = -zeta1 / t, -zeta2 / (one_ + t)
-            tmp = sqrt(sine * sine + cosine * cosine)
-            s, c = sine / tmp, cosine / tmp
-            sestpr = sqrt(t + one_) * absest
+            zeta1, zeta2 = absalp / absest, absgam / absest
+            b = (one(R) - zeta1^2 - zeta2^2) / 2
+            c2 = zeta1^2
+            t = b > 0 ? c2 / (b + sqrt(b^2 + c2)) : sqrt(b^2 + c2) - b
+            unit(-(alpha / absest) / t, -(gamma / absest) / (one(R) + t), sqrt(t + one(R)) * absest)
         end
     else
         if sest == 0
-            sestpr = zero(T)
-            sine, cosine = max(absgam, absalp) == 0 ? (one_, zero(T)) : (-gamma, alpha)
+            sine, cosine = max(absgam, absalp) == 0 ? (one(T), zero(T)) : (-conj(gamma), conj(alpha))
             s1 = max(abs(sine), abs(cosine))
-            s, c = sine / s1, cosine / s1
-            tmp = sqrt(s * s + c * c)
-            s, c = s / tmp, c / tmp
+            unit(sine / s1, cosine / s1, zero(R))
         elseif absgam <= epsl * absest
-            s, c, sestpr = zero(T), one_, absgam
+            (zero(T), one(T), absgam)
         elseif absalp <= epsl * absest
-            s1, s2 = absgam, absest
-            s1 <= s2 ? ((s, c, sestpr) = (zero(T), one_, s1)) : ((s, c, sestpr) = (one_, zero(T), s2))
+            absgam <= absest ? (zero(T), one(T), absgam) : (one(T), zero(T), absest)
         elseif absest <= epsl * absalp || absest <= epsl * absgam
-            s1, s2 = absgam, absalp
-            if s1 <= s2
-                tmp = s1 / s2
-                c = sqrt(one_ + tmp * tmp)
-                sestpr = absest * (tmp / c)
-                s = -(gamma / s2) / c
-                c = copysign(one_, alpha) / c
+            if absgam <= absalp
+                tmp = absgam / absalp
+                scl = sqrt(one(R) + tmp^2)
+                (-(conj(gamma) / absalp) / scl, (conj(alpha) / absalp) / scl, absest * (tmp / scl))
             else
-                tmp = s2 / s1
-                s = sqrt(one_ + tmp * tmp)
-                sestpr = absest / s
-                c = (alpha / s1) / s
-                s = -copysign(one_, gamma) / s
+                scl = sqrt(one(R) + (absalp / absgam)^2)
+                (-(conj(gamma) / absgam) / scl, (conj(alpha) / absgam) / scl, absest / scl)
             end
         else
-            zeta1, zeta2 = alpha / absest, gamma / absest
-            norma = max(one_ + zeta1 * zeta1 + abs(zeta1 * zeta2), abs(zeta1 * zeta2) + zeta2 * zeta2)
-            test = one_ + two * (zeta1 - zeta2) * (zeta1 + zeta2)
-            if test >= 0
-                b = (zeta1 * zeta1 + zeta2 * zeta2 + one_) * half
-                c = zeta2 * zeta2
-                t = c / (b + sqrt(abs(b * b - c)))
-                sine, cosine = zeta1 / (one_ - t), -zeta2 / t
-                sestpr = sqrt(t + four * epsl * epsl * norma) * absest
+            zeta1, zeta2 = absalp / absest, absgam / absest
+            norma = max(one(R) + zeta1^2 + zeta1 * zeta2, zeta1 * zeta2 + zeta2^2)
+            if one(R) + 2 * (zeta1 - zeta2) * (zeta1 + zeta2) >= 0
+                b = (zeta1^2 + zeta2^2 + one(R)) / 2
+                c2 = zeta2^2
+                t = c2 / (b + sqrt(abs(b^2 - c2)))
+                unit((alpha / absest) / (one(R) - t), -(gamma / absest) / t, sqrt(t + 4 * epsl^2 * norma) * absest)
             else
-                b = (zeta2 * zeta2 + zeta1 * zeta1 - one_) * half
-                c = zeta1 * zeta1
-                t = b >= 0 ? -c / (b + sqrt(b * b + c)) : b - sqrt(b * b + c)
-                sine, cosine = -zeta1 / t, -zeta2 / (one_ + t)
-                sestpr = sqrt(one_ + t + four * epsl * epsl * norma) * absest
+                b = (zeta2^2 + zeta1^2 - one(R)) / 2
+                c2 = zeta1^2
+                t = b >= 0 ? -c2 / (b + sqrt(b^2 + c2)) : b - sqrt(b^2 + c2)
+                unit(-(alpha / absest) / t, -(gamma / absest) / (one(R) + t), sqrt(one(R) + t + 4 * epsl^2 * norma) * absest)
             end
-            tmp = sqrt(sine * sine + cosine * cosine)
-            s, c = sine / tmp, cosine / tmp
         end
     end
     st!(sestpr_out, 1, sestpr)
@@ -519,7 +494,7 @@ function laic1!(job::Int, j::Int, X::ArrayArg{T}, sest::T, W::ArrayArg{T}, gamma
 end
 
 "`geqrt`: A = Q R with Q in blocks of `nb` reflectors, each with its compact WY factor T
-(Q's block = I - V T Vᵀ), T's blocks side by side in its first `nb` rows."
+(Q's block = I - V T Vᴴ), T's blocks side by side in its first `nb` rows."
 function geqrt!(m::Int, n::Int, nb::Int, A::ArrayArg{T}, lda::Int, Tm::ArrayArg{T}, ldt::Int,
                 work::ArrayArg{T}, info) where {T}
     setinfo!(info, 0)
@@ -529,16 +504,17 @@ function geqrt!(m::Int, n::Int, nb::Int, A::ArrayArg{T}, lda::Int, Tm::ArrayArg{
         for j in i:i+ib-1
             beta, t = larfg!(m - j + 1, elem(A, lda, j, j), A, lda, q -> j + q, q -> j)
             setelem!(A, lda, j, j, beta)
-            j < n && reflect_left!(A, lda, j, m, j + 1, n, t, A, lda, j, j)
+            # (Hᴴ applied)
+            j < n && reflect_left!(A, lda, j, m, j + 1, n, conj(t), A, lda, j, j)
             # T[1:jj, j] of the block (dlarft, forward, columnwise): its diagonal is tau, above it
-            # -tau T[1:jj-1, 1:jj-1] V[:, 1:jj-1]ᵀ v
+            # -tau T[1:jj-1, 1:jj-1] V[:, 1:jj-1]ᴴ v
             jj = j - i + 1
             setelem!(Tm, ldt, jj, j, t)
             for r in 1:jj-1
-                # V[:, r]ᵀ v (both unit at their own first row, zero above)
-                dotv = elem(A, lda, j, i + r - 1)
+                # V[:, r]ᴴ v (both unit at their own first row, zero above)
+                dotv = conj(elem(A, lda, j, i + r - 1))
                 for q in j+1:m
-                    dotv += elem(A, lda, q, i + r - 1) * elem(A, lda, q, j)
+                    dotv += conj(elem(A, lda, q, i + r - 1)) * elem(A, lda, q, j)
                 end
                 setelem!(Tm, ldt, r, j, -t * dotv)
             end
@@ -553,14 +529,14 @@ function geqrt!(m::Int, n::Int, nb::Int, A::ArrayArg{T}, lda::Int, Tm::ArrayArg{
     end
 end
 
-"`gemqrt`: C := Q C, Qᵀ C, C Q or C Qᵀ, with Q's blocks from `geqrt` (V and T)."
+"`gemqrt`: C := Q C, Qᴴ C, C Q or C Qᴴ, with Q's blocks from `geqrt` (V and T)."
 function gemqrt!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, nb::Int, V::ArrayArg{T}, ldv::Int,
                  Tm::ArrayArg{T}, ldt::Int, C::ArrayArg{T}, ldc::Int, work::ArrayArg{T}, info) where {T}
     setinfo!(info, 0)
     left = side == UInt8('L') || side == UInt8('l')
     notran = notrans(trans)
     blocks = collect(1:nb:k)
-    # (Qᵀ C and C Q apply the blocks first to last)
+    # (Qᴴ C and C Q apply the blocks first to last)
     (left != notran) || reverse!(blocks)
     for i in blocks
         ib = min(k - i + 1, nb)
@@ -568,41 +544,45 @@ function gemqrt!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, nb::Int, V::
         vv(q, r) = q < i + r - 1 ? zero(T) : q == i + r - 1 ? one(T) : elem(V, ldv, q, i + r - 1)
         tt(a, b) = elem(Tm, ldt, a, i + b - 1)
         if left
-            # C[i:m, :] := (I - V T' Vᵀ) C, T' = T or Tᵀ: W = Vᵀ C, W = T'ᵀ... applied column by column
+            # C[i:m, :] := (I - V T' Vᴴ) C, T' = T or Tᴴ: W = Vᴴ C, W = T' W, C -= V W, column by column
             for c in 1:n
-                w = [sum(q -> vv(q, r) * elem(C, ldc, q, c), i:m; init=zero(T)) for r in 1:ib]
-                # Qᵀ: H = I - V Tᵀ Vᵀ; Q: I - V T Vᵀ
+                w = [sum(q -> conj(vv(q, r)) * elem(C, ldc, q, c), i:m; init=zero(T)) for r in 1:ib]
                 w2 = [notran ? sum(b -> tt(a, b) * w[b], a:ib; init=zero(T)) :
-                               sum(b -> tt(b, a) * w[b], 1:a; init=zero(T)) for a in 1:ib]
+                               sum(b -> conj(tt(b, a)) * w[b], 1:a; init=zero(T)) for a in 1:ib]
                 for q in i:m
                     setelem!(C, ldc, q, c, elem(C, ldc, q, c) - sum(r -> vv(q, r) * w2[r], 1:ib; init=zero(T)))
                 end
             end
         else
-            # C[:, i:n] := C (I - V T' Vᵀ): W = C V, W = W T', C -= W Vᵀ, row by row
+            # C[:, i:n] := C (I - V T' Vᴴ): W = C V, W = W T', C -= W Vᴴ, row by row
             for r0 in 1:m
                 w = [sum(q -> elem(C, ldc, r0, q) * vv(q, r), i:n; init=zero(T)) for r in 1:ib]
                 w2 = [notran ? sum(a -> w[a] * tt(a, b), 1:b; init=zero(T)) :
-                               sum(a -> w[a] * tt(b, a), b:ib; init=zero(T)) for b in 1:ib]
+                               sum(a -> w[a] * conj(tt(b, a)), b:ib; init=zero(T)) for b in 1:ib]
                 for q in i:n
-                    setelem!(C, ldc, r0, q, elem(C, ldc, r0, q) - sum(r -> w2[r] * vv(q, r), 1:ib; init=zero(T)))
+                    setelem!(C, ldc, r0, q, elem(C, ldc, r0, q) - sum(r -> w2[r] * conj(vv(q, r)), 1:ib; init=zero(T)))
                 end
             end
         end
     end
 end
 
-## symmetric eigenvalues and singular values (Jacobi's methods)
+## symmetric and Hermitian eigenvalues, singular values (Jacobi's methods)
+
+# x·2^e, of each part of a complex x
+scale2(x::Real, e::Int) = ldexp(x, e)
+scale2(z::Complex, e::Int) = complex(ldexp(real(z), e), ldexp(imag(z), e))
 
 # the power of 2 to scale the matrix X by so that its largest magnitude is 1, where it is out
 # of the range in which sums of squares of its elements neither overflow nor underflow (else
 # 0), as LAPACK scales: the rotations are computed of X·2^e, the values unscaled after
 function jacobi_scale!(X::Matrix{T}) where {T}
-    amax = maximum(abs, X; init=zero(T))
-    rmin = sqrt(floatmin(T) / eps(T))
+    R = real(T)
+    amax = maximum(abs, X; init=zero(R))
+    rmin = sqrt(floatmin(R) / eps(R))
     (iszero(amax) || !isfinite(amax) || rmin <= amax <= inv(rmin)) && return 0
     e = -exponent(amax)
-    X .= ldexp.(X, e)
+    X .= scale2.(X, e)
     return e
 end
 
@@ -669,10 +649,11 @@ end
 # a matrix of finite elements takes about ten)
 const JACOBI_SWEEPS = 100
 
-# the eigenvalues (ascending) and eigenvectors (columns of V, n×n) of the symmetric n×n S,
-# by cyclic Jacobi rotations, until the off-diagonal elements are negligible, and whether
-# they are after `sweeps` sweeps
+# the eigenvalues (ascending) and eigenvectors (columns of V, n×n) of the symmetric or
+# Hermitian n×n S, by cyclic Jacobi rotations, until the off-diagonal elements are negligible,
+# and whether they are after `sweeps` sweeps
 function jacobi_eigen!(S::Matrix{T}, n::Int, sweeps::Int=JACOBI_SWEEPS) where {T}
+    R = real(T)
     V = zeros(T, n, n)
     for i in 1:n
         V[i, i] = one(T)
@@ -680,41 +661,46 @@ function jacobi_eigen!(S::Matrix{T}, n::Int, sweeps::Int=JACOBI_SWEEPS) where {T
     e = jacobi_scale!(S)
     converged = false
     for sweep in 0:sweeps
-        off = dia = zero(T)
+        off = dia = zero(R)
         for q in 1:n
-            dia += S[q, q]^2
+            dia += abs2(S[q, q])
             for p in 1:q-1
-                off += S[p, q]^2
+                off += abs2(S[p, q])
             end
         end
-        (converged = off <= (eps(T) / 2)^2 * (dia + off)) && break
+        (converged = off <= (eps(R) / 2)^2 * (dia + off)) && break
         sweep == sweeps && break
         for q in 2:n, p in 1:q-1
             apq = S[p, q]
             apq == 0 && continue
-            theta = (S[q, q] - S[p, p]) / (2apq)
-            t = copysign(one(T), theta) / (abs(theta) + sqrt(theta^2 + one(T)))
-            isfinite(theta) || (t = apq / (S[q, q] - S[p, p]))
-            c = one(T) / sqrt(t^2 + one(T))
+            # J = diag(1, conj(u)) [c s; -s c], u the phase of apq: the rotation of the real
+            # element |apq| that diag(1, conj(u)) makes of it; S := Jᴴ S J, V := V J
+            r = abs(apq)
+            u = apq / r
+            d = real(S[q, q]) - real(S[p, p])
+            theta = d / (2r)
+            t = copysign(one(R), theta) / (abs(theta) + sqrt(theta^2 + one(R)))
+            isfinite(theta) || (t = r / d)
+            c = one(R) / sqrt(t^2 + one(R))
             s = t * c
             for k in 1:n
                 skp, skq = S[k, p], S[k, q]
-                S[k, p] = c * skp - s * skq
-                S[k, q] = s * skp + c * skq
+                S[k, p] = c * skp - s * conj(u) * skq
+                S[k, q] = s * skp + c * conj(u) * skq
             end
             for k in 1:n
                 spk, sqk = S[p, k], S[q, k]
-                S[p, k] = c * spk - s * sqk
-                S[q, k] = s * spk + c * sqk
+                S[p, k] = c * spk - s * u * sqk
+                S[q, k] = s * spk + c * u * sqk
             end
             for k in 1:n
                 vkp, vkq = V[k, p], V[k, q]
-                V[k, p] = c * vkp - s * vkq
-                V[k, q] = s * vkp + c * vkq
+                V[k, p] = c * vkp - s * conj(u) * vkq
+                V[k, q] = s * vkp + c * conj(u) * vkq
             end
         end
     end
-    w = T[ldexp(S[i, i], -e) for i in 1:n]
+    w = R[ldexp(real(S[i, i]), -e) for i in 1:n]
     perm = sortperm(w)
     return w[perm], V[:, perm], converged
 end
@@ -733,10 +719,32 @@ function syevr!(jobz::UInt8, range::UInt8, uplo::UInt8, n::Int, A::ArrayArg{T}, 
         st!(iwork, 1, 1)
         return
     end
+    selected_eigen!(jobz, range, uplo, n, A, lda, vl, vu, il, iu, m, W, Z, ldz, info)
+end
+
+"""`heevr`: `syevr` of a Hermitian A. (`vl`, `vu` and `abstol` are of A's element type, as
+LinearAlgebra passes them: their real parts are what LAPACK reads.)"""
+function heevr!(jobz::UInt8, range::UInt8, uplo::UInt8, n::Int, A::ArrayArg{T}, lda::Int,
+                vl::T, vu::T, il::Int, iu::Int, abstol::T, m::ArrayArg{Int}, W::ArrayArg{R},
+                Z::ArrayArg{T}, ldz::Int, isuppz::ArrayArg{Int}, work::ArrayArg{T}, lwork::Int,
+                rwork::ArrayArg{R}, lrwork::Int, iwork::ArrayArg{Int}, liwork::Int, info) where {R, T<:Complex{R}}
+    setinfo!(info, 0)
+    if lwork == -1 || lrwork == -1 || liwork == -1
+        st!(work, 1, one(T))  # (no workspace is used)
+        st!(rwork, 1, one(R))
+        st!(iwork, 1, 1)
+        return
+    end
+    selected_eigen!(jobz, range, uplo, n, A, lda, real(vl), real(vu), il, iu, m, W, Z, ldz, info)
+end
+
+# the eigenvalues and vectors `syevr` and `heevr` select, of A's `uplo` triangle
+function selected_eigen!(jobz::UInt8, range::UInt8, uplo::UInt8, n::Int, A::ArrayArg{T}, lda::Int,
+                         vl::Real, vu::Real, il::Int, iu::Int, m::ArrayArg{Int}, W::ArrayArg,
+                         Z::ArrayArg{T}, ldz::Int, info) where {T}
     S = Matrix{T}(undef, n, n)
-    up = isupper(uplo)
     for j in 1:n, i in 1:n
-        S[i, j] = (up ? i <= j : i >= j) ? elem(A, lda, i, j) : elem(A, lda, j, i)
+        S[i, j] = herelem(A, lda, uplo, i, j)
     end
     w, V, converged = jacobi_eigen!(S, n)
     converged || setinfo!(info, 1)

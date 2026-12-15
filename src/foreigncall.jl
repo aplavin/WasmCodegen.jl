@@ -755,55 +755,74 @@ const RUNTIME_CCALLS = Dict{Symbol,RuntimeCcall}(
 # BLAS (libblastrampoline's ILP64 names, `dgemm_64_`): an argument by reference is loaded
 # (`:ref`), an array is passed as a reference to its first element where possible
 # (`:array`), the lengths of character arguments Fortran adds are dropped (`:skip`)
-for (p, T) in (("d", Float64), ("s", Float32))
-    B = Runtime.BLAS
-    r, a, v, x = :ref, :array, :val, :skip
-    for (name, f, kinds) in (
-            ("$(p)copy_", B.copy!, [r, a, r, a, r]),
-            ("$(p)scal_", B.scal!, [r, r, a, r]),
-            ("cblas_$(p)dot", B.dot, [v, a, v, a, v]),
-            ("$(p)nrm2_", B.nrm2, [r, a, r]),
-            ("$(p)asum_", B.asum, [r, a, r]),
-            ("$(p)axpy_", B.axpy!, [r, r, a, r, a, r]),
-            ("$(p)axpby_", B.axpby!, [r, r, a, r, r, a, r]),
-            ("i$(p)amax_", B.iamax, [r, a, r]),
-            ("$(p)gemv_", B.gemv!, [r, r, r, r, a, r, a, r, r, a, r, x]),
-            ("$(p)symv_", B.symv!, [r, r, r, a, r, a, r, r, a, r, x]),
-            ("$(p)trmv_", B.trmv!, [r, r, r, r, a, r, a, r, x, x, x]),
-            ("$(p)trsv_", B.trsv!, [r, r, r, r, a, r, a, r, x, x, x]),
-            ("$(p)ger_", B.ger!, [r, r, r, a, r, a, r, a, r]),
-            ("$(p)gemm_", B.gemm!, [r, r, r, r, r, r, a, r, a, r, r, a, r, x, x]),
-            ("$(p)syrk_", B.syrk!, [r, r, r, r, r, a, r, r, a, r, x, x]),
-            ("$(p)symm_", B.symm!, [r, r, r, r, r, a, r, a, r, r, a, r, x, x]),
-            ("$(p)trmm_", B.trmm!, [r, r, r, r, r, r, r, a, r, a, r, x, x, x, x]),
-            ("$(p)trsm_", B.trsm!, [r, r, r, r, r, r, r, a, r, a, r, x, x, x, x]))
-        RUNTIME_CCALLS[Symbol(name, "64_")] = RuntimeCcall(f, kinds)
+let B = Runtime.BLAS, P = Runtime.LAPACK, r = :ref, a = :array, v = :val, x = :skip
+    # of real and complex elements: `p` the prefix of the element type, `q` that of its real type
+    for (p, q) in (("d", "d"), ("s", "s"), ("z", "dz"), ("c", "sc"))
+        for (name, f, kinds) in (
+                ("$(p)copy_", B.copy!, [r, a, r, a, r]),
+                ("$(p)scal_", B.scal!, [r, r, a, r]),
+                ("$(q)nrm2_", B.nrm2, [r, a, r]),
+                ("$(q)asum_", B.asum, [r, a, r]),
+                ("$(p)axpy_", B.axpy!, [r, r, a, r, a, r]),
+                ("$(p)axpby_", B.axpby!, [r, r, a, r, r, a, r]),
+                ("i$(p)amax_", B.iamax, [r, a, r]),
+                ("$(p)gemv_", B.gemv!, [r, r, r, r, a, r, a, r, r, a, r, x]),
+                ("$(p)symv_", B.symv!, [r, r, r, a, r, a, r, r, a, r, x]),
+                ("$(p)trmv_", B.trmv!, [r, r, r, r, a, r, a, r, x, x, x]),
+                ("$(p)trsv_", B.trsv!, [r, r, r, r, a, r, a, r, x, x, x]),
+                ("$(p)gemm_", B.gemm!, [r, r, r, r, r, r, a, r, a, r, r, a, r, x, x]),
+                ("$(p)syrk_", B.syrk!, [r, r, r, r, r, a, r, r, a, r, x, x]),
+                ("$(p)symm_", B.symm!, [r, r, r, r, r, a, r, a, r, r, a, r, x, x]),
+                ("$(p)trmm_", B.trmm!, [r, r, r, r, r, r, r, a, r, a, r, x, x, x, x]),
+                ("$(p)trsm_", B.trsm!, [r, r, r, r, r, r, r, a, r, a, r, x, x, x, x]),
+                # LAPACK (outputs, `info` and pivots, are arrays written through)
+                ("$(p)getrf_", P.getrf!, [r, r, a, r, a, a]),
+                ("$(p)getrs_", P.getrs!, [r, r, r, a, r, a, a, r, a, x]),
+                ("$(p)getri_", P.getri!, [r, a, r, a, a, r, a]),
+                ("$(p)potrf_", P.potrf!, [r, r, a, r, a, x]),
+                ("$(p)potrs_", P.potrs!, [r, r, r, a, r, a, r, a, x]),
+                ("$(p)trtrs_", P.trtrs!, [r, r, r, r, r, a, r, a, r, a, x, x, x]),
+                ("$(p)lacpy_", P.lacpy!, [r, r, r, a, r, a, r, x]),
+                ("$(p)tzrzf_", P.tzrzf!, [r, r, a, r, a, a, r, a]),
+                ("$(p)laic1_", P.laic1!, [r, r, a, r, a, r, a, a, a]),
+                ("$(p)geqrt_", P.geqrt!, [r, r, r, a, r, a, r, a, a]),
+                ("$(p)gemqrt_", P.gemqrt!, [r, r, r, r, r, r, a, r, a, r, a, r, a, a, x, x]))
+            RUNTIME_CCALLS[Symbol(name, "64_")] = RuntimeCcall(f, kinds)
+        end
     end
-    # LAPACK (outputs, `info` and pivots, are arrays written through)
-    P = Runtime.LAPACK
-    for (name, f, kinds) in (
-            ("$(p)getrf_", P.getrf!, [r, r, a, r, a, a]),
-            ("$(p)getrs_", P.getrs!, [r, r, r, a, r, a, a, r, a, x]),
-            ("$(p)getri_", P.getri!, [r, a, r, a, a, r, a]),
-            ("$(p)potrf_", P.potrf!, [r, r, a, r, a, x]),
-            ("$(p)potrs_", P.potrs!, [r, r, r, a, r, a, r, a, x]),
-            ("$(p)trtrs_", P.trtrs!, [r, r, r, r, r, a, r, a, r, a, x, x, x]),
-            ("$(p)lacpy_", P.lacpy!, [r, r, r, a, r, a, r, x]),
-            ("$(p)geqp3_", P.geqp3!, [r, r, a, r, a, a, a, r, a]),
-            ("$(p)ormqr_", P.ormqr!, [r, r, r, r, r, a, r, a, a, r, a, r, a, x, x]),
-            ("$(p)tzrzf_", P.tzrzf!, [r, r, a, r, a, a, r, a]),
-            ("$(p)ormrz_", P.ormrz!, [r, r, r, r, r, r, a, r, a, a, r, a, r, a, x, x]),
-            ("$(p)laic1_", P.laic1!, [r, r, a, r, a, r, a, a, a]),
-            ("$(p)geqrt_", P.geqrt!, [r, r, r, a, r, a, r, a, a]),
-            ("$(p)gemqrt_", P.gemqrt!, [r, r, r, r, r, r, a, r, a, r, a, r, a, a, x, x]),
-            ("$(p)syevr_", P.syevr!, [r, r, r, r, a, r, r, r, r, r, r, a, a, a, r, a, a, r, a, r, a, x, x, x]),
-            ("$(p)gesdd_", P.gesdd!, [r, r, r, a, r, a, a, r, a, r, a, r, a, a, x]),
-            ("$(p)gesvd_", P.gesvd!, [r, r, r, r, a, r, a, a, r, a, r, a, r, a, x, x]),
-            ("$(p)sytrf_", P.sytrf!, [r, r, a, r, a, a, r, a, x]),
-            ("$(p)sytrf_rook_", P.sytrf_rook!, [r, r, a, r, a, a, r, a, x]),
-            ("$(p)sytrs_", P.sytrs!, [r, r, r, a, r, a, a, r, a, x]),
-            ("$(p)sytrs_rook_", P.sytrs_rook!, [r, r, r, a, r, a, a, r, a, x]))
-        RUNTIME_CCALLS[Symbol(name, "64_")] = RuntimeCcall(f, kinds)
+    for p in ("d", "s")
+        for (name, f, kinds) in (
+                ("cblas_$(p)dot", B.dot, [v, a, v, a, v]),
+                ("$(p)ger_", B.ger!, [r, r, r, a, r, a, r, a, r]),
+                ("$(p)geqp3_", P.geqp3!, [r, r, a, r, a, a, a, r, a]),
+                ("$(p)ormqr_", P.ormqr!, [r, r, r, r, r, a, r, a, a, r, a, r, a, x, x]),
+                ("$(p)ormrz_", P.ormrz!, [r, r, r, r, r, r, a, r, a, a, r, a, r, a, x, x]),
+                ("$(p)syevr_", P.syevr!, [r, r, r, r, a, r, r, r, r, r, r, a, a, a, r, a, a, r, a, r, a, x, x, x]),
+                ("$(p)gesdd_", P.gesdd!, [r, r, r, a, r, a, a, r, a, r, a, r, a, a, x]),
+                ("$(p)gesvd_", P.gesvd!, [r, r, r, r, a, r, a, a, r, a, r, a, r, a, x, x]),
+                ("$(p)sytrf_", P.sytrf!, [r, r, a, r, a, a, r, a, x]),
+                ("$(p)sytrf_rook_", P.sytrf_rook!, [r, r, a, r, a, a, r, a, x]),
+                ("$(p)sytrs_", P.sytrs!, [r, r, r, a, r, a, a, r, a, x]),
+                ("$(p)sytrs_rook_", P.sytrs_rook!, [r, r, r, a, r, a, a, r, a, x]))
+            RUNTIME_CCALLS[Symbol(name, "64_")] = RuntimeCcall(f, kinds)
+        end
+    end
+    for p in ("z", "c")
+        for (name, f, kinds) in (
+                # (CBLAS's complex dots write the result through their last argument)
+                ("cblas_$(p)dotu_sub", B.dot_sub!, [v, a, v, a, v, a]),
+                ("cblas_$(p)dotc_sub", B.dotc_sub!, [v, a, v, a, v, a]),
+                ("$(p)geru_", B.ger!, [r, r, r, a, r, a, r, a, r]),
+                ("$(p)gerc_", B.gerc!, [r, r, r, a, r, a, r, a, r]),
+                ("$(p)hemv_", B.hemv!, [r, r, r, a, r, a, r, r, a, r, x]),
+                ("$(p)geqp3_", P.geqp3!, [r, r, a, r, a, a, a, r, a, a]),
+                ("$(p)unmqr_", P.ormqr!, [r, r, r, r, r, a, r, a, a, r, a, r, a, x, x]),
+                ("$(p)unmrz_", P.ormrz!, [r, r, r, r, r, r, a, r, a, a, r, a, r, a, x, x]),
+                ("$(p)herk_", B.herk!, [r, r, r, r, r, a, r, r, a, r, x, x]),
+                ("$(p)hemm_", B.hemm!, [r, r, r, r, r, a, r, a, r, r, a, r, x, x]),
+                ("$(p)heevr_", P.heevr!, [r, r, r, r, a, r, r, r, r, r, r, a, a, a, r, a, a, r, a, r, a, r, a, x, x, x]))
+            RUNTIME_CCALLS[Symbol(name, "64_")] = RuntimeCcall(f, kinds)
+        end
     end
 end
 

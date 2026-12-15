@@ -168,11 +168,82 @@ function la_svd_jobs(i::Int, j::Int)
     return (dd, vd)
 end
 
+# complex elements: a well-conditioned matrix, its Hermitian positive definite square
+cmat(m, n, s) = complex.(wmat(m, n, s), wmat(m, n, s + 0.9) .- 1)
+cvec(n, s) = [cis(0.7k + s) * (1 + 0.1k) for k in 1:n]
+hpd(n, s) = (A = cmat(n, n, s); A' * A)
+
+la_cdot(n::Int) = (v = cvec(10n, 0.2); w = cvec(10n, 1.1);
+                   (reim(dot(v, w))..., reim(BLAS.dotu(v, w))..., norm(v), BLAS.asum(v), Float64(BLAS.iamax(v)),
+                    BLAS.nrm2(3n, v, 2), BLAS.nrm2(3n, v, -3), reim(BLAS.dotc(2n, v, -2, w, 3))...))
+la_cgemm(n::Int) = (A = cmat(n + 3, 5, 0.1); B = cmat(5, 4, 0.7); x = cvec(5, 0.3); y = cvec(n + 3, 0.4);
+                    C = A * B; D = A' * A; E = A * A'; F = transpose(A) * A; G = B' * A';
+                    (reim(C[1, 1])..., reim(C[end, end])..., reim(D[2, 3])..., reim(D[3, 2])..., reim(D[4, 4])...,
+                     reim(E[end, 1])..., reim(F[2, 5])..., reim(G[2, 3])..., reim(sum(A * x))..., reim(sum(A' * y))...,
+                     reim(sum(transpose(A) * y))...))
+# (against the products of the elements as ComplexF64)
+la_cgemm32(n::Int) = (A = cmat(n + 3, 5, 0.1); B = cmat(5, 4, 0.7); A32 = ComplexF32.(A); B32 = ComplexF32.(B);
+                      (isapprox(A32 * B32, A * B; rtol=1e-6), isapprox(A32' * A32, A' * A; rtol=1e-6),
+                       isapprox(A32 * A32', A * A'; rtol=1e-6)))
+function la_cmul!(n::Int)
+    A = cmat(5, 4, 0.3); B = cmat(4, 6, 0.2); C = fill(1.0 + 2im, 5, 6); mul!(C, A, B, 0.5 - 1im, 2.0 + 0.5im)
+    x = fill(1.0im, 5); mul!(x, A, cvec(4, 0.1), 1.0 + 1im, 3.0)
+    G = cmat(5, 4, 0.8); BLAS.ger!(0.5 + 1im, cvec(5, 0.2), cvec(4, 0.6), G)
+    U = cmat(5, 4, 0.8); BLAS.geru!(0.5 + 1im, cvec(5, 0.2), cvec(4, 0.6), U)
+    H = hpd(4, 0.4); h = BLAS.hemv('U', H, cvec(4, 0.9)); l = BLAS.hemv('L', 2.0 + 1im, H, cvec(4, 0.9))
+    M = BLAS.hemm('L', 'U', H, cmat(4, 3, 0.1)); R = BLAS.hemm('R', 'L', H, cmat(3, 4, 0.1))
+    S = cmat(4, 4, 0.5); s = Symmetric(S) * cvec(4, 0.3); P = Symmetric(S, :L) * cmat(4, 2, 0.6)
+    return (reim(C[1, 1])..., reim(C[5, 6])..., reim(x[1])..., reim(x[5])..., reim(G[2, 3])..., reim(U[2, 3])...,
+            reim(sum(h))..., reim(sum(l))..., reim(M[3, 2])..., reim(R[2, 3])..., reim(sum(s))..., reim(P[4, 2])...)
+end
+function la_cherk(n::Int)
+    A = cmat(n + 2, 3, 0.2); C = fill(1.0 + 1im, 3, 3)
+    BLAS.herk!('U', 'C', 0.5, A, 2.0, C); D = BLAS.herk('L', 'N', 1.5, A); S = BLAS.syrk('U', 'T', 1.0 + 1im, A)
+    return (reim(C[1, 2])..., reim(C[2, 2])..., reim(C[3, 3])..., reim(D[3, 1])..., reim(D[2, 2])..., reim(S[2, 3])...)
+end
+la_ctri(n::Int) = (A = cmat(5, 5, 0.1); b = cvec(5, 0.2); B = cmat(5, 3, 0.4);
+                   (reim(sum(UpperTriangular(A) \ b))..., reim(sum(LowerTriangular(A) \ B))...,
+                    reim(sum(UpperTriangular(A)' \ b))..., reim(sum(transpose(LowerTriangular(A)) \ b))...,
+                    reim(sum(UpperTriangular(A) * b))..., reim(sum(LowerTriangular(A)' * b))...,
+                    reim(sum(B' / UpperTriangular(A)))..., reim(sum(UnitLowerTriangular(A) * B))..., reim(sum(inv(UpperTriangular(A))))...))
+la_clu(n::Int) = (A = cmat(n + 3, n + 3, 0.3); b = cvec(n + 3, 0.5); F = lu(A);
+                  (reim(det(A))..., reim(sum(A \ b))..., reim(sum(A' \ b))..., reim(sum(transpose(A) \ b))...,
+                   reim(sum(inv(A)))..., reim(sum(F.L))..., reim(sum(F.U))..., Float64(sum(F.p))))
+la_cchol(n::Int) = (A = hpd(n + 3, 0.2); b = cvec(n + 3, 0.6); C = cholesky(Hermitian(A)); L = cholesky(Hermitian(A, :L));
+                    (reim(sum(C.U))..., reim(sum(L.L))..., reim(sum(C \ b))..., reim(sum(L \ b))..., det(C),
+                     Float64(isposdef(A)), Float64(isposdef(-A))))
+cvec4(x) = (reim(x[1])..., reim(x[2])..., reim(x[3])..., reim(x[4])...)
+la_cqr(n::Int) = (A = cmat(n + 4, 4, 0.3); b = cvec(n + 4, 0.1); F = qr(A);
+                  (cvec4(F \ b)..., abs(F.R[1, 1]), abs(F.R[4, 4]), sum(abs.(F.Q' * b)), sum(abs.(F.Q * [b[1:4]; zeros(n)])),
+                   sum(abs.(b' * F.Q)), sum(abs.(Matrix(F.Q)))))
+la_cqrp(n::Int) = (A = cmat(n + 4, 4, 0.3); b = cvec(n + 4, 0.1); F = qr(A, ColumnNorm());
+                   (cvec4(F \ b)..., Float64(F.p[1]), abs(F.R[1, 1]), sum(abs.(F.Q' * b))))
+la_clsq(n::Int) = (A = cmat(3, 5 + n, 0.2); x = A \ cvec(3, 0.4); (reim(x[1])..., reim(x[2])..., reim(x[end])..., reim(sum(x))...))
+la_crankdef(n::Int) = (A = cmat(6, 3, 0.1); A = hcat(A, A[:, 1] + (1 + 2im) * A[:, 2]); cvec4(A \ cvec(6, 0.7)))
+
+# eigenvectors are defined up to a phase: compared by their absolute values, and A V = V Λ
+function la_ceigen(n::Int)
+    H = Hermitian(hpd(n + 3, 0.2) - 3I); E = eigen(H); w = eigvals(H); L = eigen(Hermitian(Matrix(H), :L))
+    return (w[1], w[end], sum(w), sum(abs.(E.vectors)), abs(E.vectors[1, 2]), sum(eigvals(H, 1:2)),
+            sum(eigvals(H, -1.0, 5.0)), Float64(norm(H * E.vectors - E.vectors * Diagonal(E.values)) < 1e-12 * norm(H)),
+            Float64(norm(E.vectors' * E.vectors - I) < 1e-12), sum(L.values), sum(abs.(L.vectors)))
+end
+# elements near the ends of the floating-point range: the matrix is scaled before the rotations
+la_ceig_scaled(s::Float64) = (H = Hermitian(s .* hpd(4, 0.3)); E = eigen(H);
+                              (E.values[1] / s, E.values[end] / s, sum(abs.(E.vectors)), abs(E.vectors[2, 3])))
+la_cstrided_views(n::Int) = (A = cmat(6, 5, 0.3); V = view(A, 1:2:5, 2:4); x = view(cvec(9, 0.1), 1:3:7);
+                             y = V * x; W = view(A, 2:4, 1:3) * view(A, 1:3, 2:5);
+                             (reim(y[1])..., reim(y[3])..., reim(sum(V' * y))..., reim(W[1, 1])..., reim(W[3, 4])...,
+                              reim(dot(x, view(A, 1, 1:3)))..., norm(view(A, 2, :))))
+
 @testset "Jacobi iterations that do not converge" begin
     L = WasmCodegen.Runtime.LAPACK
     A = wmat(5, 4, 0.2); S = A' * A
     @test L.jacobi_eigen!(copy(S), 4)[3]
     @test !L.jacobi_eigen!(copy(S), 4, 1)[3]
+    H = hpd(4, 0.2)
+    @test L.jacobi_eigen!(copy(H), 4)[3]
+    @test !L.jacobi_eigen!(copy(H), 4, 1)[3]
     @test L.jacobi_svd(5, 4, copy(A).ref, 5, false, false)[4]
     @test !L.jacobi_svd(5, 4, copy(A).ref, 5, false, false, 1)[4]
     @test L.jacobi_svd(4, 5, copy(A')[:, :].ref, 4, true, true)[4]
@@ -258,6 +329,25 @@ end
         @wtest_approx la_lsq(n - 1)
     end
     @wtest la_gemm32(1)
+    for n in 1:3
+        @wtest_approx la_cdot(n)
+        @wtest_approx la_cgemm(n)
+        @wtest_approx la_cherk(n)
+        @wtest_approx la_clu(n)
+        @wtest_approx la_cchol(n)
+        @wtest_approx la_ceigen(n)
+        @wtest_approx la_cqr(n - 1)
+        @wtest_approx la_cqrp(n - 1)
+        @wtest_approx la_clsq(n - 1)
+    end
+    @wtest_approx la_crankdef(1)
+    for s in (1e-300, 1.0, 1e200)
+        @wtest_approx la_ceig_scaled(s)
+    end
+    @wtest la_cgemm32(1)
+    @wtest_approx la_cmul!(1)
+    @wtest_approx la_ctri(1)
+    @wtest_approx la_cstrided_views(1)
     @wtest_approx la_mul!(1)
     @wtest_approx la_tri(1)
     @wtest_approx la_rankdef(1)

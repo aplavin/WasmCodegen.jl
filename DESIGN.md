@@ -506,16 +506,19 @@ code follows the process as its native code does.
   `objectid` and `===`, so that a table built natively and serialized is found the same
   way); `deepcopy`'s `jl_new_structv` (a new immutable from an array of its fields).
 - **BLAS and LAPACK** (`runtime/blas.jl`, `lapack.jl`): what LinearAlgebra calls in
-  libblastrampoline, on Float64 and Float32: levels 1 to 3 (`dot`, norms, `gemv`, `gemm`,
-  triangular and symmetric products and solves, rank updates), LU (`getrf`, `getrs`,
-  `getri`), Cholesky (`potrf`, `potrs`), triangular solves, QR (`geqrt`/`gemqrt`, pivoted
+  libblastrampoline. On Float64, Float32, ComplexF64 and ComplexF32: levels 1 to 3 (`dot`,
+  norms, `gemv`, `gemm`, triangular, symmetric and Hermitian products and solves, rank
+  updates: `herk`, `gerc`, ...), LU (`getrf`, `getrs`, `getri`), Cholesky (`potrf`,
+  `potrs`), triangular solves, symmetric and Hermitian eigenvalues (`syevr`, `heevr`, by
+  Jacobi's method). On Float64 and Float32 only: QR (`geqrt`/`gemqrt`, pivoted
   `geqp3`/`ormqr`) and the rank-deficient least squares behind `\` (`laic1`, `tzrzf`,
   `ormrz`), symmetric indefinite factorizations (Bunch-Kaufman's `sytrf`/`sytrs` and their
-  rook variants: LAPACK's `dsytf2` ported), symmetric eigenvalues (`syevr`) and singular
-  values (`gesdd`, `gesvd`) by Jacobi's methods: reference algorithms, unblocked. An array argument is a `MemoryRef` where the
+  rook variants: LAPACK's `dsytf2` ported) and singular values (`gesdd`, `gesvd`, by
+  Jacobi's method). Reference algorithms, unblocked. An array argument is a `MemoryRef` where the
   pointer's memory is known, else the pointer; outputs are written through. Results agree
   with an optimized BLAS's within rounding (the order of sums differs). Vectors of eigen- and
-  singular values agree up to their signs. Not yet: nonsymmetric eigenvalues.
+  singular values agree up to their signs (phases, of complex ones). Not yet: nonsymmetric
+  eigenvalues.
 - **Hashes as the C runtime computes them**, so that dictionaries built at compile time are
   found at run time: `objectid` of symbols (their hash: MurmurHash3 of the name, mixed;
   symbols in the image carry it, computed natively), of isbits values of 1, 2, 4 or 8
