@@ -69,37 +69,40 @@ let R = WasmCodegen.Runtime
         # (Base's `show_delim_array` and `show` of a named tuple, with the context's entry a
         # `Pair{Symbol,Any}`: `:typeinfo => t` of a type `t` known only at run time is
         # `Pair{Symbol,typeof(t)}`, whose constructor converts `t` to its own field type by a
-        # dynamic call)
+        # dynamic call. Of a named tuple, Base's two loops over its fields unrolled: in them, a
+        # field of a named tuple of fields of different types is of all their types, which
+        # inference merges into abstract ones, and is shown by a dynamic call)
         function show(io::IO, t::NamedTuple)
-            n = nfields(t)
-            for i = 1:n
-                if typeof(getfield(t, i)) !== fieldtype(typeof(t), i)
-                    show(io, typeof(t))
-                    print(io, "(")
-                    show(io, Tuple(t))
-                    print(io, ")")
-                    return
-                end
+            if !namedtuple_fields_exact(t)
+                show(io, typeof(t))
+                print(io, "(")
+                show(io, Tuple(t))
+                print(io, ")")
+                return
             end
-            if n == 0
+            if nfields(t) == 0
                 print(io, "NamedTuple()")
             else
                 typeinfo = get(io, :typeinfo, Any)
                 print(io, "(")
-                for i = 1:n
-                    show_sym(io, fieldname(typeof(t), i))
-                    print(io, " = ")
-                    show(IOContext(io, Pair{Symbol,Any}(:typeinfo,
-                                   t isa typeinfo <: NamedTuple ? fieldtype(typeinfo, i) : Any)),
-                         getfield(t, i))
-                    if n == 1
-                        print(io, ",")
-                    elseif i < n
-                        print(io, ", ")
-                    end
-                end
+                show_namedtuple_fields(io, t, t isa typeinfo <: NamedTuple, typeinfo)
                 print(io, ")")
             end
+        end
+        # whether each field of the named tuple holds a value of its field's type itself (not of
+        # a subtype of an abstract one, nor of a member of a `Union`)
+        @generated namedtuple_fields_exact(t::NamedTuple) =
+            Expr(:&&, true, (:(typeof(getfield(t, $i)) === fieldtype(typeof(t), $i)) for i in 1:fieldcount(t))...)
+        # the fields of the named tuple, each in the context of its field's type in `typeinfo` if
+        # `typed` (the named tuple being of that type), else of `Any`
+        @generated function show_namedtuple_fields(io::IO, t::NamedTuple, typed::Bool, typeinfo)
+            n = fieldcount(t)
+            Expr(:block, (quote
+                show_sym(io, fieldname(typeof(t), $i))
+                print(io, " = ")
+                show(IOContext(io, Pair{Symbol,Any}(:typeinfo, typed ? fieldtype(typeinfo, $i) : Any)), getfield(t, $i))
+                $(n == 1 ? :(print(io, ",")) : i < n ? :(print(io, ", ")) : nothing)
+            end for i in 1:n)..., nothing)
         end
         show_delim_array(io::IO, itr, op, delim, cl, delim_one, i1=1, n=typemax(Int)) =
             show_delim_iterated(io, itr, op, delim, cl, delim_one, i1, n)

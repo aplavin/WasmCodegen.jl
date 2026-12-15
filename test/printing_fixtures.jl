@@ -133,6 +133,25 @@ function show_structs(io::IO, n::Int)
 end
 show_structs_wasm(n::Int) = (show_structs(Core.stdout, n); Int32(0))
 
+# a value in units, shown with them: its type's parameter, which a `show` of a value of an
+# abstract type of it (`NTUnit`) finds only at run time
+struct NTUnit{U}; x::Float64; end
+Base.show(io::IO, q::NTUnit{U}) where {U} = print(io, q.x, ' ', U)
+# named tuples of fields of more types than a call is split into, three of them values in
+# different units (in a loop over the fields, all three of the abstract `NTUnit`); one field;
+# none; in the context of their type; nested; and in a message
+@noinline unit_row(n::Int) = (time = n, freq = NTUnit{:GHz}(1.5n), baseline = (:A, :B), IF = n + 1, product = (:R, :L),
+                              uv = NTUnit{:m}(2.5), w = NTUnit{:s}(0.5))
+function show_namedtuples(io::IO, n::Int)
+    show(io, unit_row(n)); println(io)
+    show(io, (x = NTUnit{:GHz}(n),)); println(io)
+    show(io, NamedTuple()); println(io)
+    show(IOContext(io, :typeinfo => @NamedTuple{x::Float32, f::NTUnit{:Hz}}), (x = Float32(n), f = NTUnit{:Hz}(1.0))); println(io)
+    show(io, (row = unit_row(n), key = (n, NTUnit{:m}(n)))); println(io)
+    print(io, string("more than one visibility of ", unit_row(n)), '\n')
+end
+show_namedtuples_wasm(n::Int) = (show_namedtuples(Core.stdout, n); Int32(0))
+
 # the text of a caught exception whose message shows a named tuple
 @noinline check_group(n::Int) = n > 0 ? throw(ArgumentError(string("no group ", group_key(n)))) : n
 function group_error_text(n::Int)
@@ -154,6 +173,7 @@ for n in (1, 2); REFS[(:show_typeinfo, n)] = sprint(show_typeinfo, n); end
 REFS[(:many, 3)] = many(3)
 for n in (1, 2); REFS[(:show_tuples, n)] = sprint(show_tuples, n); end
 for n in (1, 2); REFS[(:show_structs, n)] = sprint(show_structs, n); end
+for n in (1, 2); REFS[(:show_namedtuples, n)] = sprint(show_namedtuples, n); end
 REFS[(:group_error_text, 3)] = group_error_text(3) * "\n"
 # (an invalid value of an enum: Base prefixes its module)
 const INVALID = reinterpret(Fruit, Int32(17))

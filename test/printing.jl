@@ -6,7 +6,7 @@ using Test
 using ..Main: wcompile, wasm_run, WasmCodegen, LAST_OUTPUT
 
 using ..PrintingTests: TYPES, TYPE_NAMES, ENUMS, FUNCS, REFS, type_str, enum_shown, fruit_shown, invalid_shown,
-    func_shown, func_printed, show_typeinfo, show_typeinfo_wasm, many, show_tuples_wasm, show_structs_wasm, group_error_text_wasm
+    func_shown, func_printed, show_typeinfo, show_typeinfo_wasm, many, show_tuples_wasm, show_structs_wasm, show_namedtuples_wasm, group_error_text_wasm
 
 @testset "printing in a closed world" begin
     @testset "type names" begin
@@ -72,6 +72,14 @@ using ..PrintingTests: TYPES, TYPE_NAMES, ENUMS, FUNCS, REFS, type_str, enum_sho
             @test LAST_OUTPUT[] == REFS[(:show_structs, n)]
         end
         @test (WasmCodegen.compile(show_structs_wasm, (Int,); config=WasmCodegen.Config(verify=:error)); true)
+    end
+    @testset "named tuples of fields of different types" begin
+        c = wcompile(show_namedtuples_wasm, (Int,))
+        for n in (1, 2)
+            @test wasm_run(c, "show_namedtuples_wasm", n; rettype=Int32) == 0
+            @test LAST_OUTPUT[] == REFS[(:show_namedtuples, n)]
+        end
+        @test (WasmCodegen.compile(show_namedtuples_wasm, (Int,); config=WasmCodegen.Config(verify=:error)); true)
     end
     @testset "print of many arguments" begin
         @test wasm_run(wcompile(many, (Int,)), "many", 3; rettype=Tuple{Int,UInt}) == REFS[(:many, 3)]
