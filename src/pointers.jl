@@ -478,11 +478,10 @@ function load_bits!(fc::FnCtx, p::CGVal, byte, off::Int, n::Int, @nospecialize(P
     if typed
         # an aligned whole element of the owner's typed view: one array.get, no call; else
         # as without a typed view (the byte view of an owner of bytes, then the helpers)
-        arr, boff = typed_view_offset!(fc, p, b, off, stg)
+        arr, idx = typed_view_index!(fc, p, b, off, stg)
         if!(fc.b)
         emit!(fc.b, :local_get, arr)
-        emit!(fc.b, :local_get, boff); emit!(fc.b, :i64_const, trailing_zeros(n)); emit!(fc.b, :i64_shr_u)
-        emit!(fc.b, :i32_wrap_i64)
+        emit!(fc.b, :local_get, idx); emit!(fc.b, :i32_wrap_i64)
         emit!(fc.b, :array_get, array_type!(fc.cgm.types, stg))
         storage_to_bits!(fc.b, stg)
         emit!(fc.b, :local_set, acc)
@@ -624,11 +623,10 @@ function store_bits!(fc::FnCtx, p::CGVal, byte, off::Int, n::Int, bits::Int, @no
     stg = P === nothing ? nothing : view_storage(P)
     if stg !== nothing && storage_bytes(stg) == n && ptr_owner(p) isa Int
         # an aligned whole element of the owner's typed view: one array.set, no call
-        arr, boff = typed_view_offset!(fc, p, b, off, stg)
+        arr, idx = typed_view_index!(fc, p, b, off, stg)
         if!(fc.b)
         emit!(fc.b, :local_get, arr)
-        emit!(fc.b, :local_get, boff); emit!(fc.b, :i64_const, trailing_zeros(n)); emit!(fc.b, :i64_shr_u)
-        emit!(fc.b, :i32_wrap_i64)
+        emit!(fc.b, :local_get, idx); emit!(fc.b, :i32_wrap_i64)
         emit!(fc.b, :local_get, bits); bits_to_storage!(fc.b, stg)
         emit!(fc.b, :array_set, array_type!(fc.cgm.types, stg))
         else!(fc.b)
@@ -1698,8 +1696,8 @@ end
 
 # The typed view of an owner: for a pointer without static origin into a memory whose
 # elements are stored as `stg` laid out as Julia lays them out (a memory of Float64, of
-# ComplexF64, of Int32, ...), the array, the owner's base address and the array's length in
-# bytes, kept in locals per owner local and storage. An aligned access of a whole element in
+# ComplexF64, of Int32, ...), the array, the owner's base address and the array's length (in
+# elements), kept in locals per owner local and storage. An aligned access of a whole element in
 # the view is then one array access, with no call; others go through the helpers.
 
 # the storage of a view for a load or store of a value of the primitive type `P`
@@ -1732,30 +1730,29 @@ function typed_view!(fc::FnCtx, owner::Int, stg)
     return (arr, base, len)
 end
 
-# with the view refreshed: the locals (array, byte offset) and on the stack whether the
-# access of an element at `b + off` is in the view and aligned (an i32)
-function typed_view_offset!(fc::FnCtx, p::CGVal, b::Int, off::Int, stg)
+# with the view refreshed: the locals (array, element index) and on the stack whether the
+# element at `b + off` is in the view and aligned to its elements (an i32). One compare: the byte
+# offset rotated right by s = log2 of the element size is its element index when aligned; when
+# not, a low bit set is rotated into the top s, so it is >= 2^(64-s) >= 2^32 > len
+function typed_view_index!(fc::FnCtx, p::CGVal, b::LeafVal, off::Int, stg)
     arr, base, len = typed_view!(fc, ptr_owner(p)::Int, stg)
-    n = storage_bytes(stg)
-    boff = new_local!(fc, I64)
-    emit!(fc.b, :local_get, b)
+    idx = new_local!(fc, I64)
+    push_leaf!(fc, b)
     off != 0 && (emit!(fc.b, :i64_const, off); emit!(fc.b, :i64_add))
     emit!(fc.b, :local_get, base); emit!(fc.b, :i64_sub)
-    emit!(fc.b, :local_tee, boff)
+    emit!(fc.b, :i64_const, trailing_zeros(storage_bytes(stg))); emit!(fc.b, :i64_rotr)
+    emit!(fc.b, :local_tee, idx)
     emit!(fc.b, :local_get, len); emit!(fc.b, :i64_lt_u)
-    emit!(fc.b, :local_get, boff); emit!(fc.b, :i64_const, n - 1); emit!(fc.b, :i64_and); emit!(fc.b, :i64_eqz)
-    emit!(fc.b, :i32_and)
-    return (arr, boff)
+    return (arr, idx)
 end
 
 # the body of `jl_ptr_view_<stg>(owner) -> (array, base, len)`: of the owners whose bytes are
 # an array of `stg` elements laid out as Julia lays them out (a memory of Float64, of
-# ComplexF64, ...), the array, the base address and the array's length in bytes; of others, a
-# null array and length 0
+# ComplexF64, ...), the array, the base address and the array's length in elements; of others,
+# a null array and length 0
 function finish_typed_view!(cgm::CGModule, f::Func, stg, owners)
     ts = cgm.types
     at = array_type!(ts, stg)
-    n = storage_bytes(stg)
     b = Builder(cgm.mod, f)
     tid = add_local!(f, I32)
     arr = add_local!(f, RefType(at, true))
@@ -1772,7 +1769,6 @@ function finish_typed_view!(cgm::CGModule, f::Func, stg, owners)
         emit!(b, :local_get, 0); call!(b, object_hash_func!(cgm))
         emit!(b, :i64_extend_i32_u); emit!(b, :i64_const, 32); emit!(b, :i64_shl)
         emit!(b, :local_get, arr); emit!(b, :array_len); emit!(b, :i64_extend_i32_u)
-        emit!(b, :i64_const, n); emit!(b, :i64_mul)
         return!(b)
         end!(b)
     end

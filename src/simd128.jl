@@ -275,34 +275,18 @@ end
 
 ## vector loads and stores through pointers without a static origin
 
-# the fused path: one check of the vector's bytes in the owner's typed view, then an array access
-# per lane; through the typed helpers per lane otherwise
+# the fused path: when the first lane is an aligned element in the owner's typed view
+# (`typed_view_index!`), an array access per lane; through the typed helpers per lane otherwise.
+# A vector reaching past the end of the view is accessed lane by lane in order either way, up to
+# the first lane past it, which traps: at its own array access on the fused path, at the helpers'
+# array access of that element otherwise
 fused_vector_access(p::CGVal, @nospecialize(T)) =
     p.origin === nothing && ptr_owner(p) isa Int && view_storage(T) !== nothing
 
-# the locals (array, byte offset) and on the stack whether the `nbytes` bytes at the address of
-# `p` are in its owner's typed view and aligned to its elements (an i32)
-function vector_view_check!(fc::FnCtx, p::CGVal, stg, nbytes::Int)
-    arr, base, len = typed_view!(fc, ptr_owner(p)::Int, stg)
-    n = storage_bytes(stg)
-    boff = new_local!(fc, I64)
-    push_leaf!(fc, p.leaves[1])
-    emit!(fc.b, :local_get, base); emit!(fc.b, :i64_sub)
-    emit!(fc.b, :local_tee, boff)
-    emit!(fc.b, :local_get, len); emit!(fc.b, :i64_lt_u)
-    emit!(fc.b, :local_get, len); emit!(fc.b, :local_get, boff); emit!(fc.b, :i64_sub)
-    emit!(fc.b, :i64_const, nbytes); emit!(fc.b, :i64_ge_u)
-    emit!(fc.b, :i32_and)
-    emit!(fc.b, :local_get, boff); emit!(fc.b, :i64_const, n - 1); emit!(fc.b, :i64_and); emit!(fc.b, :i64_eqz)
-    emit!(fc.b, :i32_and)
-    return (arr, boff)
-end
-
-# push the array, the index of lane `k` of the vector at byte offset `boff`
-function push_lane_elem!(fc::FnCtx, arr::Int, boff::Int, @nospecialize(T), k::Int)
+# push the array, the index of lane `k` of the vector whose first lane is at index `idx`
+function push_lane_elem!(fc::FnCtx, arr::Int, idx::Int, k::Int)
     emit!(fc.b, :local_get, arr)
-    emit!(fc.b, :local_get, boff); emit!(fc.b, :i64_const, trailing_zeros(sizeof(T))); emit!(fc.b, :i64_shr_u)
-    emit!(fc.b, :i32_wrap_i64)
+    emit!(fc.b, :local_get, idx); emit!(fc.b, :i32_wrap_i64)
     k > 0 && (emit!(fc.b, :i32_const, k); emit!(fc.b, :i32_add))
 end
 
@@ -318,11 +302,11 @@ function vector_load!(fc::FnCtx, p::CGVal, sh)
     _, N, T, wt = sh
     stg = view_storage(T)
     at = array_type!(fc.cgm.types, stg)
-    arr, boff = vector_view_check!(fc, p, stg, N * sizeof(T))
+    arr, idx = typed_view_index!(fc, p, p.leaves[1], 0, stg)
     r = new_local!(fc, V128)
     if!(fc.b)
     for k in 0:N-1
-        push_lane_elem!(fc, arr, boff, T, k)
+        push_lane_elem!(fc, arr, idx, k)
         emit!(fc.b, :array_get, at)
         k == 0 ? simd!(fc, simd_name(sh, :splat)) : simd!(fc, simd_name(sh, :replace_lane), k)
     end
@@ -345,10 +329,10 @@ function vector_store!(fc::FnCtx, x::CGVal, p::CGVal, sh)
     _, N, T, wt = sh
     stg = view_storage(T)
     at = array_type!(fc.cgm.types, stg)
-    arr, boff = vector_view_check!(fc, p, stg, N * sizeof(T))
+    arr, idx = typed_view_index!(fc, p, p.leaves[1], 0, stg)
     if!(fc.b)
     for k in 0:N-1
-        push_lane_elem!(fc, arr, boff, T, k)
+        push_lane_elem!(fc, arr, idx, k)
         push_leaf!(fc, x.leaves[k+1])
         emit!(fc.b, :array_set, at)
     end

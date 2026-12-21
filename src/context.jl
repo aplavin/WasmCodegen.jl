@@ -280,7 +280,7 @@ mutable struct FnCtx
     "The byte views of pointer owners, by owner local (see `byte_view!`)."
     byteviews::Dict{Int,NTuple{4,Int}}
     "The typed views of pointer owners, by (owner local, storage): (the owner they were made for,
-    or -1 when made at function entry, array, base, length) (see `typed_view!`)."
+    or -1 when made at function entry, array, base, length in elements) (see `typed_view!`)."
     typedviews::Dict{Tuple{Int,StorageType},NTuple{4,Int}}
     "The v128 locals of SIMD vectors, by their leaf locals (see simd128.jl)."
     v128s::Dict{Vector{Int},Int}

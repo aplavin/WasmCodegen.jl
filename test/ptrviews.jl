@@ -165,6 +165,12 @@ two_storage(n::Int) = (v = [0.5i for i in 1:n]; GC.@preserve v (two_storages(poi
     return s
 end
 reassign(n::Int) = (a = [1.0 * i for i in 1:n]; b = [-2.0 * i for i in 1:n]; GC.@preserve a b reassigned(pointer(a), pointer(b), n))
+# aligned accesses outside the view (before its first element, past its last) trap, as through
+# the helpers; inside it, as natively
+@noinline load_at(p::Ptr{T}, i::Int) where {T} = unsafe_load(p, i)
+@noinline store_at!(p::Ptr{T}, x::T, i::Int) where {T} = unsafe_store!(p, x, i)
+outside_load(i::Int) = (v = [1.0, 2.0, 3.0]; GC.@preserve v load_at(pointer(v), i))
+outside_store(i::Int) = (v = Int32[1, 2, 3]; GC.@preserve v store_at!(pointer(v), Int32(7), i); sum(v))
 # an argument never dereferenced: no view made for it
 @noinline passthru(p::Ptr{Float64}, n::Int) = p + 8n
 untouched(n::Int) = (v = zeros(4); GC.@preserve v Int(passthru(pointer(v), n) - pointer(v)))
@@ -188,6 +194,13 @@ untouched(n::Int) = (v = zeros(4); GC.@preserve v Int(passthru(pointer(v), n) - 
     @wtest two_storage(6)
     @wtest reassign(5)
     @wtest untouched(3)
+    for i in 1:3
+        @wtest outside_load(i)
+        @wtest outside_store(i)
+    end
+    for i in (0, 4, -5, 1 << 29), f in (outside_load, outside_store)
+        @test wasm_run(wcompile(f, (Int,)), string(nameof(f)), i; rettype=Base.return_types(f, (Int,))[1])[1] === :trap
+    end
     # the accessing function's own code: inline array accesses through the view made at its
     # entry; and no view for an argument that is never dereferenced
     body(f, name) = [i for (mi, info) in wcompile(f, (Int,)).cgm.funcs if mi.def isa Method && mi.def.name === name
@@ -195,6 +208,8 @@ untouched(n::Int) = (v = zeros(4); GC.@preserve v Int(passthru(pointer(v), n) - 
     calls(is) = Set(i.imm[1].name for i in is if i.op === :call)
     b = body(ev_f64, :scale!)
     @test any(i -> i.op === :array_get, b) && any(i -> i.op === :array_set, b) && "jl_ptr_view_f64" in calls(b)
+    # (whether an element is in the view and aligned: one compare of its offset rotated)
+    @test any(i -> i.op === :i64_rotr, b)
     @test "jl_ptr_view_i32" in calls(body(ev_i32, :scale!))
     @test !("jl_ptr_view_f64" in calls(body(untouched, :passthru)))
 end

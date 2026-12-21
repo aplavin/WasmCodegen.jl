@@ -137,6 +137,11 @@ function static_origin(n::Int)
     end
     return sum(x)
 end
+# a vector reaching past the end of its owner's view, or starting before it: a trap
+@noinline vload_at(::Type{V}, p::Ptr{T}, i::Int) where {V,T} = lanes(S.vload(V, p + i * sizeof(T)))
+@noinline vstore_at(x::V, p::Ptr{T}, i::Int) where {V,T} = S.vstore(x, p + i * sizeof(T))
+vload_end(i::Int) = (x = Float32[1, 2, 3, 4, 5, 6]; GC.@preserve x vload_at(F4, pointer(x), i))
+vstore_end(i::Int) = (x = Float32[1, 2, 3, 4, 5, 6]; GC.@preserve x vstore_at(mkvec(F4, j -> -j), pointer(x), i); sum(x))
 # a vector carried by a loop (the v128 rebuilt from the carry's lanes)
 @noinline function vdot(px::Ptr{Float64}, py::Ptr{Float64}, n::Int)
     acc = S.splat(D2, 0.0)
@@ -242,6 +247,13 @@ has_inst(f, op) = any(i -> i.op === op, (i for g in wcompile(f, (Int,)).cgm.mod.
         @wtest complex_scale(n)
         @wtest static_origin(n)
         @wtest dot_d2(n)
+    end
+    for i in 0:2
+        @wtest vload_end(i)
+        @wtest vstore_end(i)
+    end
+    for i in (-1, 3, 6), f in (vload_end, vstore_end)
+        @test wasm_run(wcompile(f, (Int,)), string(nameof(f)), i; rettype=Base.return_types(f, (Int,))[1])[1] === :trap
     end
     # the instructions: v128 arithmetic; muladd a multiply and an add, as scalar muladd (with
     # relaxed SIMD, relaxed_madd: below)
