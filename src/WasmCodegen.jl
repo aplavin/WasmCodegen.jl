@@ -53,6 +53,7 @@ include("runtime/lapack.jl")
 end
 include("interpreter.jl")
 include("collect.jl")
+include("redundancy.jl")
 include("prepare.jl")
 include("layout.jl")
 include("values.jl")

@@ -1161,11 +1161,6 @@ function emit_expr!(fc::FnCtx, ex::Expr, @nospecialize(typ))
         # whose element types are, `splatnew(NamedTuple{names, typeof(t)}, t)`)
         isconstant(T) || return emit_splatnew_rt!(fc, T, tuple_elements(fc, tup), typ)
         return emit_new!(fc, constant_value(T), tuple_elements(fc, tup))
-    elseif head === :boundscheck
-        cb = Base.JLOptions().check_bounds
-        cb == 1 && return const_value(fc, true)
-        cb == 2 && return const_value(fc, false)
-        return const_value(fc, isempty(ex.args) ? true : ex.args[1] !== false)
     elseif head === :static_parameter
         return const_value(fc, fc.info.mi.sparam_vals[ex.args[1]::Int])
     elseif head === :foreigncall

@@ -204,17 +204,44 @@ function is_type_computation(stmt::Expr, flag, world::UInt)
     return false
 end
 
+# whether the checks of an `Expr(:boundscheck)` are kept, by the `--check-bounds` of this process
+function keeps_boundscheck(ex::Expr)
+    cb = Base.JLOptions().check_bounds
+    cb == 1 && return true
+    cb == 2 && return false
+    return isempty(ex.args) || ex.args[1] !== false
+end
+
+"""
+    fold_boundschecks!(ir) -> IRCode
+
+Replace each `Expr(:boundscheck)` by the constant `--check-bounds` makes it, and decide the branches
+on it: the blocks of the checks left out are left unreachable, without the edges by which they
+would be exits of the loops they are in.
+"""
+function fold_boundschecks!(ir::CC.IRCode)
+    changed = false
+    for inst in ir.stmts
+        Meta.isexpr(inst[:stmt], :boundscheck) || continue
+        inst[:stmt] = keeps_boundscheck(inst[:stmt])
+        changed = true
+    end
+    changed || return ir
+    return CC.compact!(ir, true)
+end
+
 """
     prepare_ir(world, mi, exceptions) -> IRCode
 
-The IR of `mi`, ready for structurizing (exceptions as the program uses them).
+The IR of `mi`, ready for structurizing (exceptions as the program uses them, what is computed
+more than once computed once).
 """
 function prepare_ir(w::ClosedWorld, mi::Core.MethodInstance, exceptions::Symbol=:none)
-    ir = get_ircode(w, mi)
+    ir = fold_boundschecks!(get_ircode(w, mi))
     # (where nothing catches, handlers are dropped; where nothing reads what is caught, the
     # exceptions are not built: see `exceptions.jl`)
     exceptions === :none && (ir = strip_exception_handling!(ir))
     exceptions === :values || (ir = trap_throws!(ir, w.world))
     ir = drop_unused!(ir, w.world)
-    return ir
+    return reuse_values!(ir, w.world)
 end

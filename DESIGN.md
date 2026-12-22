@@ -27,7 +27,8 @@ collect: CC.compile! under WasmInterpreter    ── juliac's typeinf_ext_toplev
   │  check: juliac's trim verifier, on the native interpreter (trim_check)
   ▼
 per function: CodeInfo → IRCode → prepare → StructuredIRCode (IRStructurizer.jl)
-  │  prepare: exceptions as the program uses them, drop unused type computations
+  │  prepare: exceptions as the program uses them, drop unused type computations,
+  │  the checks left out, compute once what is computed more than once
   ▼
 emit: walk the structured IR → WasmBuilder (validating builder)
   │  simple code: a local per value; per-type helpers for memory access and boxing
@@ -205,6 +206,36 @@ into copies, all exact:
 - **Dead carries.** A loop carry nothing reads has no locals. IRStructurizer's
 terminator type check is stricter than Julia's IR (a phi's edge value may be wider than
 the phi when a branch narrowed it), so that one validation is skipped.
+
+**Before structurizing** (`prepare.jl`), an `Expr(:boundscheck)` is replaced by the constant it
+is (section 7) and the branches on it are decided. A check left out is otherwise an exit of the
+loop it is in, and a loop of several exits leaves them through flags, tested in each iteration.
+
+**Values computed once** (`redundancy.jl`). Base's array code computes the same things at each
+access: the array's size and memory, the strides, the index. Natively LLVM computes them once;
+`wasm-opt` does not, as it must assume that a load of a field traps or is of a field written
+since. Julia's IR says neither happens, so a call that a dominating statement has computed, of
+the same (`===`) arguments, is that one's value, and one that is the same in every iteration of
+a loop is computed before it. One walk of the dominator tree does both, over the calls inference
+proved without effects and consistent, of any function, and loads of the fields of mutable
+objects, with the values of the blocks that dominate the one it is at. It is exact because:
+
+- *loads* have the version of the fields as an argument, as in an SSA form of memory: every
+  call that inference has not proved without effects makes a new one, but `memoryrefset!`
+  (the elements of a memory are not fields), and so do a handler and a merge where versions
+  may differ, where SSA form places a phi: the iterated dominance frontier of the writes and
+  the handlers (the header of a loop that writes). No alias analysis: a write of any field
+  is one of all;
+- a *replaced* statement ran after the one it takes its value from, which gave the same value
+  and did not throw (a check repeated is the first one). Nothing else moves or goes;
+- a statement *computed before a loop* may run where it did not, so it is one that neither throws
+  nor traps whatever the branches around it: its effects are computed again from its arguments'
+  types, as inference's may hold only there (`isdefined(x, :v) && x.v`); its arguments are
+  defined (not a variable assigned on some paths only); it is a builtin or intrinsic whose code
+  has no trap (not a division, nor a field at an index not known at compile time);
+- the *index* of an unchecked reference, a sum of terms of several loops (`i + (j-1)*n`), is
+  regrouped as a chain of references, one per loop, the outermost's first: the arithmetic is
+  modular, and a reference is not an access.
 
 **Exceptions** (`exceptions.jl`) are Wasm's: one tag, whose payload is the exception
 object, `throw`, and `try_table`. What a program needs is decided for its closed world:
@@ -475,13 +506,13 @@ image holds none: a `cfunction`'s pointer in a value built at compile time is nu
 as other pointers of the build process are.
 
 **Bounds checks.** An `Expr(:boundscheck)` is a constant of the module, decided when it is
-compiled as native code's is: by the `--check-bounds` of the Julia process that compiles the
-module. With `yes` every check is kept, `@inbounds` or not; with `no` none is; otherwise a
-check is kept but where `@inbounds` reaches it (an index into an inline tuple too). So the same
-program can give two modules: one built by a process started with `--check-bounds=yes` (as
-`Pkg.test` starts its own, and CI through it) throws the `BoundsError` that one built by a
-plain `julia` leaves out under `@inbounds`. It is not an option of `Config`: the compiled
-code follows the process as its native code does.
+compiled as native code's is (`prepare.jl`): by the `--check-bounds` of the Julia process that
+compiles the module. With `yes` every check is kept, `@inbounds` or not; with `no` none is;
+otherwise a check is kept but where `@inbounds` reaches it (an index into an inline tuple too).
+So the same program can give two modules: one built by a process started with
+`--check-bounds=yes` (as `Pkg.test` starts its own, and CI through it) throws the `BoundsError`
+that one built by a plain `julia` leaves out under `@inbounds`. It is not an option of `Config`:
+the compiled code follows the process as its native code does.
 
 ## 8. The runtime
 
@@ -701,7 +732,8 @@ The code generator emits simple code and `compile` optimizes it with `wasm-opt -
 (`Config(optimize=...)`; the features are listed explicitly: `-all` enables proposals V8
 does not ship). Allocating locals, putting values on the operand stack and inlining small
 helpers are Binaryen's job, which it does far better than a code generator's own passes
-would (JuliaSyntax's parser: 147,000 locals to 3,500). A raw module is not meant to run:
+would (JuliaSyntax's parser: 147,000 locals to 3,500). Only what needs Julia's effects and types,
+which a Wasm module no longer has, is done before (section 3). A raw module is not meant to run:
 its large functions have frames of thousands of locals, which overflow the stack of a
 recursive parser. What the code generator does avoid is code `wasm-opt` would have to
 remove at a cost: without the rules of section 3, `wasm-opt` takes 13 times longer on the
@@ -728,10 +760,11 @@ streams), the image (tables, symbols, cycles, identity), exceptions (try/catch/f
 rethrow, the exceptions of Base and of the code generator's checks), strings, Unicode and
 printing found missing by sweeping WasmTarget.jl's catalogue of Base operations, and
 JuliaC.jl's own test programs (reshape, dispatch, reductions, concatenations, printing;
-the untrimmable one must be rejected), and the C linkage of section 11 (`test/clinkage.jl`: the
-same functions calling a C library natively and, compiled, the library built for wasm64 with
-emscripten, with the toolchains of `test/clinkage/shell.nix`; skipped without them). The tests
-run the optimized modules. The examples: `examples/lorenz`
+the untrimmable one must be rejected), what computing values once must keep (writes between
+loads, loops of no iteration, what throws and when), and the C linkage of section 11
+(`test/clinkage.jl`: the same functions calling a C library natively and, compiled, the library
+built for wasm64 with emscripten, with the toolchains of `test/clinkage/shell.nix`; skipped
+without them). The tests run the optimized modules. The examples: `examples/lorenz`
 (OrdinaryDiffEq), `examples/mtk` (a ModelingToolkit model), `examples/juliasyntax` (Julia's
 parser, compared with native JuliaSyntax node for node on Base's sources), each with a page.
 
