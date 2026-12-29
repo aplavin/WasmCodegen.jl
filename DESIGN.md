@@ -541,8 +541,8 @@ the compiled code follows the process as its native code does.
   norms, `gemv`, `gemm`, triangular, symmetric and Hermitian products and solves, rank
   updates: `herk`, `gerc`, ...), LU (`getrf`, `getrs`, `getri`), Cholesky (`potrf`,
   `potrs`), triangular solves, symmetric and Hermitian eigenvalues (`syevr`, `heevr`, by
-  Jacobi's method). On Float64 and Float32 only: QR (`geqrt`/`gemqrt`, pivoted
-  `geqp3`/`ormqr`) and the rank-deficient least squares behind `\` (`laic1`, `tzrzf`,
+  Householder reflectors and QL rotations). On Float64 and Float32 only: QR (`geqrt`/`gemqrt`,
+  pivoted `geqp3`/`ormqr`) and the rank-deficient least squares behind `\` (`laic1`, `tzrzf`,
   `ormrz`), symmetric indefinite factorizations (Bunch-Kaufman's `sytrf`/`sytrs` and their
   rook variants: LAPACK's `dsytf2` ported) and singular values (`gesdd`, `gesvd`, by
   Jacobi's method). Products of matrices are made by copied blocks and tiles, as GotoBLAS's;

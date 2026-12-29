@@ -567,7 +567,7 @@ function gemqrt!(side::UInt8, trans::UInt8, m::Int, n::Int, k::Int, nb::Int, V::
     end
 end
 
-## symmetric and Hermitian eigenvalues, singular values (Jacobi's methods)
+## symmetric and Hermitian eigenvalues, singular values (Jacobi's method)
 
 # x·2^e, of each part of a complex x
 scale2(x::Real, e::Int) = ldexp(x, e)
@@ -575,8 +575,8 @@ scale2(z::Complex, e::Int) = complex(ldexp(real(z), e), ldexp(imag(z), e))
 
 # the power of 2 to scale the matrix X by so that its largest magnitude is 1, where it is out
 # of the range in which sums of squares of its elements neither overflow nor underflow (else
-# 0), as LAPACK scales: the rotations are computed of X·2^e, the values unscaled after
-function jacobi_scale!(X::Matrix{T}) where {T}
+# 0), as LAPACK scales: the eigenvalues are computed of X·2^e, the values unscaled after
+function eigen_scale!(X::Matrix{T}) where {T}
     R = real(T)
     amax = maximum(abs, X; init=zero(R))
     rmin = sqrt(floatmin(R) / eps(R))
@@ -645,64 +645,80 @@ function compensated(s::T, r::T, x::T) where {T}
     return t, r + (abs(s) >= abs(x) ? (s - t) + x : (x - t) + s)
 end
 
-# the sweeps of rotations after which Jacobi's methods give up (they converge quadratically:
+# the sweeps of rotations after which Jacobi's method gives up (it converges quadratically:
 # a matrix of finite elements takes about ten)
 const JACOBI_SWEEPS = 100
 
-# the eigenvalues (ascending) and eigenvectors (columns of V, n×n) of the symmetric or
-# Hermitian n×n S, by cyclic Jacobi rotations, until the off-diagonal elements are negligible,
-# and whether they are after `sweeps` sweeps
-function jacobi_eigen!(S::Matrix{T}, n::Int, sweeps::Int=JACOBI_SWEEPS) where {T}
+# the eigenvalues (ascending) and eigenvectors (columns of V, n×n) of the symmetric or Hermitian
+# n×n S, which is overwritten: Householder reflectors make it tridiagonal (LAPACK's `hetd2`), and QL
+# rotations with implicit shifts diagonal (EISPACK's `imtql2`); and whether each eigenvalue came in
+# `iterations` of these
+function tridiagonal_eigen!(S::Matrix{T}, n::Int, iterations::Int=30) where {T}
     R = real(T)
-    V = zeros(T, n, n)
-    for i in 1:n
-        V[i, i] = one(T)
-    end
-    e = jacobi_scale!(S)
-    converged = false
-    for sweep in 0:sweeps
-        off = dia = zero(R)
-        for q in 1:n
-            dia += abs2(S[q, q])
-            for p in 1:q-1
-                off += abs2(S[p, q])
-            end
+    e = eigen_scale!(S)
+    # `b[j]` is between the diagonal's elements j and j + 1
+    b, taus, w = zeros(R, n), zeros(T, n), zeros(T, n)
+    for j in 1:n-1
+        # S := Hᴴ S H = S - v wᴴ - w vᴴ of the rows and columns r, H = I - tau v vᴴ, v kept in S[r, j]
+        r = j+1:n
+        beta, tau = larfg!(n - j, S[j+1, j], S.ref, n, k -> j + 1 + k, Returns(j))
+        b[j], taus[j] = real(beta), tau
+        tau == 0 && continue
+        S[j+1, j] = one(T)
+        for c in r
+            w[c] = tau * sum(q -> conj(S[q, c]) * S[q, j], r)
         end
-        (converged = off <= (eps(R) / 2)^2 * (dia + off)) && break
-        sweep == sweeps && break
-        for q in 2:n, p in 1:q-1
-            apq = S[p, q]
-            apq == 0 && continue
-            # J = diag(1, conj(u)) [c s; -s c], u the phase of apq: the rotation of the real
-            # element |apq| that diag(1, conj(u)) makes of it; S := Jᴴ S J, V := V J
-            r = abs(apq)
-            u = apq / r
-            d = real(S[q, q]) - real(S[p, p])
-            theta = d / (2r)
-            t = copysign(one(R), theta) / (abs(theta) + sqrt(theta^2 + one(R)))
-            isfinite(theta) || (t = r / d)
-            c = one(R) / sqrt(t^2 + one(R))
-            s = t * c
-            for k in 1:n
-                skp, skq = S[k, p], S[k, q]
-                S[k, p] = c * skp - s * conj(u) * skq
-                S[k, q] = s * skp + c * conj(u) * skq
-            end
-            for k in 1:n
-                spk, sqk = S[p, k], S[q, k]
-                S[p, k] = c * spk - s * u * sqk
-                S[q, k] = s * spk + c * u * sqk
-            end
-            for k in 1:n
-                vkp, vkq = V[k, p], V[k, q]
-                V[k, p] = c * vkp - s * conj(u) * vkq
-                V[k, q] = s * vkp + c * conj(u) * vkq
-            end
+        half = tau / 2 * sum(q -> conj(w[q]) * S[q, j], r)
+        for q in r
+            w[q] -= half * S[q, j]
+        end
+        for c in r, q in r
+            S[q, c] -= S[q, j] * conj(w[c]) + w[q] * conj(S[c, j])
         end
     end
-    w = R[ldexp(real(S[i, i]), -e) for i in 1:n]
-    perm = sortperm(w)
-    return w[perm], V[:, perm], converged
+    d = R[real(S[i, i]) for i in 1:n]
+    V = T[i == j for i in 1:n, j in 1:n]
+    for j in n-1:-1:1
+        reflect_left!(V.ref, n, j + 1, n, j + 1, n, taus[j], S.ref, n, j + 1, j)
+    end
+    # less than the rounding of the largest elements
+    negligible = eps(R) / 2 * maximum(j -> abs(d[j]) + abs(b[j]), 1:n; init=zero(R))
+    converged = true
+    for l in 1:n
+        for iteration in 0:iterations
+            # the block from l to m, where the first element beside the diagonal is negligible
+            m = something(findfirst(k -> k == n || abs(b[k]) <= negligible, l:n)) + l - 1
+            m == l && break
+            iteration == iterations && (converged = false; break)
+            # the shift: the eigenvalue of its first two rows that is nearer to d[l]
+            g = (d[l+1] - d[l]) / 2b[l]
+            g = d[m] - d[l] + b[l] / (g + copysign(hypot(g, one(R)), g))
+            s, c, p = one(R), one(R), zero(R)
+            i = m - 1
+            while i >= l
+                f, h = s * b[i], c * b[i]
+                r = b[i+1] = hypot(f, g)
+                r == 0 && break
+                s, c = f / r, g / r
+                g = d[i+1] - p
+                r = (d[i] - g) * s + 2c * h
+                p = s * r
+                d[i+1] = g + p
+                g = c * r - h
+                @inbounds for k in 1:n
+                    x, y = V[k, i], V[k, i+1]
+                    V[k, i], V[k, i+1] = c * x - s * y, s * x + c * y
+                end
+                i -= 1
+            end
+            d[i+1] -= p
+            # (not after a rotation of nothing, where the block splits)
+            i < l && (b[l] = g)
+            b[m] = zero(R)
+        end
+    end
+    perm = sortperm(d)
+    return ldexp.(d[perm], -e), V[:, perm], converged
 end
 
 """`syevr`: the eigenvalues (ascending) and, with `jobz` 'V', eigenvectors of the symmetric
@@ -746,7 +762,7 @@ function selected_eigen!(jobz::UInt8, range::UInt8, uplo::UInt8, n::Int, A::Arra
     for j in 1:n, i in 1:n
         S[i, j] = herelem(A, lda, uplo, i, j)
     end
-    w, V, converged = jacobi_eigen!(S, n)
+    w, V, converged = tridiagonal_eigen!(S, n)
     converged || setinfo!(info, 1)
     sel = range == UInt8('V') || range == UInt8('v') ? [k for k in 1:n if vl < w[k] <= vu] :
           range == UInt8('I') || range == UInt8('i') ? collect(il:iu) : collect(1:n)

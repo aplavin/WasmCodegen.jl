@@ -242,14 +242,20 @@ la_cstrided_views(n::Int) = (A = cmat(6, 5, 0.3); V = view(A, 1:2:5, 2:4); x = v
                              (reim(y[1])..., reim(y[3])..., reim(sum(V' * y))..., reim(W[1, 1])..., reim(W[3, 4])...,
                               reim(dot(x, view(A, 1, 1:3)))..., norm(view(A, 2, :))))
 
-@testset "Jacobi iterations that do not converge" begin
+# more elements, also ones that differ by orders of magnitude along the diagonal
+function la_eigen_large(n::Int, slope::Float64)
+    A = wmat(n, n, 0.2); S = Symmetric([exp(slope * (i + j)) * (A[i, j] + A[j, i]) for i in 1:n, j in 1:n]); E = eigen(S)
+    return (maximum(abs, E.values), Float64(norm(S * E.vectors - E.vectors * Diagonal(E.values)) < 1e-13 * norm(S)), Float64(norm(E.vectors' * E.vectors - I) < 1e-12))
+end
+
+@testset "iterations that do not converge" begin
     L = WasmCodegen.Runtime.LAPACK
     A = wmat(5, 4, 0.2); S = A' * A
-    @test L.jacobi_eigen!(copy(S), 4)[3]
-    @test !L.jacobi_eigen!(copy(S), 4, 1)[3]
+    @test L.tridiagonal_eigen!(copy(S), 4)[3]
+    @test !L.tridiagonal_eigen!(copy(S), 4, 1)[3]
     H = hpd(4, 0.2)
-    @test L.jacobi_eigen!(copy(H), 4)[3]
-    @test !L.jacobi_eigen!(copy(H), 4, 1)[3]
+    @test L.tridiagonal_eigen!(copy(H), 4)[3]
+    @test !L.tridiagonal_eigen!(copy(H), 4, 1)[3]
     @test L.jacobi_svd(5, 4, copy(A).ref, 5, false, false)[4]
     @test !L.jacobi_svd(5, 4, copy(A).ref, 5, false, false, 1)[4]
     @test L.jacobi_svd(4, 5, copy(A')[:, :].ref, 4, true, true)[4]
@@ -337,6 +343,9 @@ end
     @wtest la_gemm32(1)
     @wtest_approx la_blocks(131, 5, 260)
     @wtest_approx la_blocks(5, 515, 3)
+    for slope in (0.0, 0.5, -0.5)
+        @wtest_approx la_eigen_large(40, slope)
+    end
     for n in 1:3
         @wtest_approx la_cdot(n)
         @wtest_approx la_cgemm(n)
