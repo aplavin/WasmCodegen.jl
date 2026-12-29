@@ -1,8 +1,9 @@
-# BLAS, for what LinearAlgebra calls in libblastrampoline: reference BLAS's algorithms on
-# real and complex elements (Float64, Float32, ComplexF64, ComplexF32), column-major. An array argument is a `MemoryRef` to its
-# first element where the code generator knows the memory the pointer points into, else
-# the pointer. Results can differ from an optimized BLAS's in their last bits (the order of
-# sums), as those of any two BLAS libraries do.
+# BLAS, for what LinearAlgebra calls in libblastrampoline: reference BLAS's algorithms, but for
+# the products of matrices, on real and complex elements (Float64, Float32, ComplexF64,
+# ComplexF32), column-major. An array argument is a `MemoryRef` to its first element where the
+# code generator knows the memory the pointer points into, else the pointer. Results can differ
+# from an optimized BLAS's in their last bits (the order of sums), as those of any two BLAS
+# libraries do.
 
 module BLAS
 
@@ -259,41 +260,84 @@ gerc!(args...) = rank1!(conj, args...)
 
 ## level 3
 
-# C[i, j] := alpha s + beta C[i, j] (C not read where beta is zero; alpha and beta are real for
-# `herk`)
-@inline function update!(C::ArrayArg{T}, ldc::Int, i::Int, j::Int, alpha::Number, s::T, beta::Number) where {T}
-    c = alpha == 0 ? zero(T) : alpha * s
-    beta == 0 || (c += beta * elem(C, ldc, i, j))
-    setelem!(C, ldc, i, j, c)
-end
+# Products of general matrices, as GotoBLAS makes them: blocks of A and B are copied in the order
+# they are read in, and C is changed a tile at a time, by sums that stay in local variables.
+# Without the copies a product reads one of its matrices across the columns, a cache line per
+# element.
 
-function gemm!(ta::UInt8, tb::UInt8, m::Int, n::Int, k::Int, alpha::T, A::ArrayArg{T}, lda::Int,
-               B::ArrayArg{T}, ldb::Int, beta::T, C::ArrayArg{T}, ldc::Int) where {T}
-    (m == 0 || n == 0) && return
-    for j in 1:n, i in 1:m
-        s = zero(T)
-        if alpha != 0
-            for l in 1:k
-                s += opelem(A, lda, ta, i, l) * opelem(B, ldb, tb, l, j)
-            end
-        end
-        update!(C, ldc, i, j, alpha, s, beta)
+# the rows and columns of a tile
+const TILE_ROWS, TILE_COLUMNS = 2, 4
+# a block of A, of so many rows and columns, stays in the caches; so does one of B, of as many rows
+# as that has columns
+const BLOCK_ROWS, BLOCK_DEPTH, BLOCK_COLUMNS = 128, 256, 512
+
+# P := x(i, l) for l in 1:depth, of `width` indices i in 1:count after another (zeros beyond `count`)
+function pack!(x::F, P::Memory{T}, width::Int, count::Int, depth::Int) where {F,T}
+    p = 0
+    for first in 1:width:count, l in 1:depth, i in first:first+width-1
+        @inbounds P[p += 1] = i <= count ? x(i, l) : zero(T)
     end
 end
 
-# C := alpha A f.(A)ᵀ + beta C (t = 'N') or alpha f.(A)ᵀ A + beta C, in the `uplo` triangle
+# a tile of A B, column by column, by the parts of the blocks of A and B from after `a` and `b`
+@inline function tile(A::Memory{T}, a::Int, B::Memory{T}, b::Int, depth::Int) where {T}
+    s11 = s21 = s12 = s22 = s13 = s23 = s14 = s24 = zero(T)
+    @inbounds for _ in 1:depth
+        a1, a2 = A[a+1], A[a+2]
+        b1, b2, b3, b4 = B[b+1], B[b+2], B[b+3], B[b+4]
+        s11 += a1 * b1; s21 += a2 * b1
+        s12 += a1 * b2; s22 += a2 * b2
+        s13 += a1 * b3; s23 += a2 * b3
+        s14 += a1 * b4; s24 += a2 * b4
+        a += TILE_ROWS
+        b += TILE_COLUMNS
+    end
+    return (s11, s21, s12, s22, s13, s23, s14, s24)
+end
+
+# C[i, j] := alpha Σ_l a(i, l) b(l, j) + beta C[i, j] where `inside(i, j)`, of an m×n C and l in 1:k
+# (C is not read where beta is zero)
+function product!(inside::I, a::FA, b::FB, m::Int, n::Int, k::Int, alpha::Number, beta::Number,
+                  C::ArrayArg{T}, ldc::Int) where {I,FA,FB,T}
+    if beta != 1
+        for j in 1:n, i in 1:m
+            inside(i, j) && setelem!(C, ldc, i, j, beta == 0 ? zero(T) : T(beta * elem(C, ldc, i, j)))
+        end
+    end
+    (m == 0 || n == 0 || k == 0 || alpha == 0) && return
+    A = Memory{T}(undef, cld(min(m, BLOCK_ROWS), TILE_ROWS) * TILE_ROWS * min(k, BLOCK_DEPTH))
+    B = Memory{T}(undef, cld(min(n, BLOCK_COLUMNS), TILE_COLUMNS) * TILE_COLUMNS * min(k, BLOCK_DEPTH))
+    for j0 in 0:BLOCK_COLUMNS:n-1, l0 in 0:BLOCK_DEPTH:k-1
+        columns, depth = min(n - j0, BLOCK_COLUMNS), min(k - l0, BLOCK_DEPTH)
+        pack!((j, l) -> T(alpha * b(l0 + l, j0 + j)), B, TILE_COLUMNS, columns, depth)
+        for i0 in 0:BLOCK_ROWS:m-1
+            rows = min(m - i0, BLOCK_ROWS)
+            pack!((i, l) -> a(i0 + i, l0 + l), A, TILE_ROWS, rows, depth)
+            for j1 in 0:TILE_COLUMNS:columns-1, i1 in 0:TILE_ROWS:rows-1
+                is, js = i0+i1+1:min(i0 + i1 + TILE_ROWS, m), j0+j1+1:min(j0 + j1 + TILE_COLUMNS, n)
+                # (of a triangle: whether the tile has a corner in it)
+                inside(first(is), last(js)) || inside(last(is), first(js)) || continue
+                sums = tile(A, i1 * depth, B, j1 * depth, depth)
+                for (y, j) in enumerate(js), (x, i) in enumerate(is)
+                    inside(i, j) && setelem!(C, ldc, i, j, elem(C, ldc, i, j) + sums[x+(y-1)*TILE_ROWS])
+                end
+            end
+        end
+    end
+end
+
+gemm!(ta::UInt8, tb::UInt8, m::Int, n::Int, k::Int, alpha::T, A::ArrayArg{T}, lda::Int,
+      B::ArrayArg{T}, ldb::Int, beta::T, C::ArrayArg{T}, ldc::Int) where {T} =
+    product!(Returns(true), (i, l) -> opelem(A, lda, ta, i, l), (l, j) -> opelem(B, ldb, tb, l, j),
+             m, n, k, alpha, beta, C, ldc)
+
+# C := alpha A f.(A)ᵀ + beta C (t = 'N') or alpha f.(A)ᵀ A + beta C, in the `uplo` triangle (alpha and
+# beta are real for `herk`)
 function rankk!(f, uplo::UInt8, t::UInt8, n::Int, k::Int, alpha::Number, A::ArrayArg{T}, lda::Int,
                 beta::Number, C::ArrayArg{T}, ldc::Int) where {T}
-    for j in 1:n, i in (isupper(uplo) ? (1:j) : (j:n))
-        s = zero(T)
-        if alpha != 0
-            for l in 1:k
-                s += notrans(t) ? elem(A, lda, i, l) * f(elem(A, lda, j, l)) :
-                                  f(elem(A, lda, l, i)) * elem(A, lda, l, j)
-            end
-        end
-        update!(C, ldc, i, j, alpha, s, beta)
-    end
+    upper, normal = isupper(uplo), notrans(t)
+    product!((i, j) -> upper ? i <= j : i >= j, (i, l) -> normal ? elem(A, lda, i, l) : f(elem(A, lda, l, i)),
+             (l, j) -> normal ? f(elem(A, lda, j, l)) : elem(A, lda, l, j), n, n, k, alpha, beta, C, ldc)
 end
 syrk!(args...) = rankk!(identity, args...)
 # (alpha and beta real; the diagonal made real, as reference BLAS does unless C stays as it is)
@@ -309,21 +353,10 @@ end
 # C := alpha A B + beta C (left) or alpha B A + beta C, A[i, j] = `aelem`(A, lda, uplo, i, j)
 function selfadjoint_mm!(aelem, side::UInt8, uplo::UInt8, m::Int, n::Int, alpha::T, A::ArrayArg{T},
                          lda::Int, B::ArrayArg{T}, ldb::Int, beta::T, C::ArrayArg{T}, ldc::Int) where {T}
-    for j in 1:n, i in 1:m
-        s = zero(T)
-        if alpha != 0
-            if isleft(side)
-                for l in 1:m
-                    s += aelem(A, lda, uplo, i, l) * elem(B, ldb, l, j)
-                end
-            else
-                for l in 1:n
-                    s += elem(B, ldb, i, l) * aelem(A, lda, uplo, l, j)
-                end
-            end
-        end
-        update!(C, ldc, i, j, alpha, s, beta)
-    end
+    a(i, j) = aelem(A, lda, uplo, i, j)
+    b(i, j) = elem(B, ldb, i, j)
+    isleft(side) ? product!(Returns(true), a, b, m, n, m, alpha, beta, C, ldc) :
+                   product!(Returns(true), b, a, m, n, n, alpha, beta, C, ldc)
 end
 symm!(args...) = selfadjoint_mm!(symelem, args...)
 hemm!(args...) = selfadjoint_mm!(herelem, args...)

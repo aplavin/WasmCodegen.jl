@@ -12,6 +12,12 @@ la_gemm(n::Int) = (A = wmat(n + 3, 5, 0.1); B = wmat(5, 4, 0.7); C = A * B; D = 
                    (C[1, 1], C[end, end], D[2, 3], E[end, 1], sum(A * ones(5)), sum(A' * ones(n + 3))))
 la_gemm32(n::Int) = (A = Float32.(wmat(n + 3, 5, 0.1)); B = Float32.(wmat(5, 4, 0.7)); C = A * B;
                      (Float64(C[1, 1]), Float64(C[end, end]), Float64(sum(A' * A))))
+# products of more rows, columns and terms than a block has
+function la_blocks(m::Int, n::Int, k::Int)
+    A = wmat(m, k, 0.1); B = wmat(k, n, 0.7); C = A * B; D = mul!(ones(n, m), B', A', 2.0, 0.5)
+    F = wmat(m, k, 0.4); U = BLAS.syrk('U', 'N', 1.5, F); L = BLAS.syrk('L', 'T', 1.5, F); S = Symmetric(wmat(m, m, 0.2), :L) * F
+    return (C[1, 1], C[m, n], sum(C), D[n, m], sum(D), U[1, m], sum(triu(U)), L[k, 1], sum(tril(L)), S[m, 1], sum(S))
+end
 la_mul!(n::Int) = (A = wmat(5, 4, 0.3); B = wmat(4, 6, 0.2); C = ones(5, 6); mul!(C, A, B, 2.0, 0.5);
                    x = ones(5); mul!(x, A, ones(4), 1.0, 3.0); (C[1, 1], C[5, 6], x[1], x[5]))
 la_tri(n::Int) = (A = wmat(5, 5, 0.1); b = [1.0 * k for k in 1:5]; B = wmat(5, 3, 0.4);
@@ -329,6 +335,8 @@ end
         @wtest_approx la_lsq(n - 1)
     end
     @wtest la_gemm32(1)
+    @wtest_approx la_blocks(131, 5, 260)
+    @wtest_approx la_blocks(5, 515, 3)
     for n in 1:3
         @wtest_approx la_cdot(n)
         @wtest_approx la_cgemm(n)

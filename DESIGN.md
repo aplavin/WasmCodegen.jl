@@ -545,7 +545,8 @@ the compiled code follows the process as its native code does.
   `geqp3`/`ormqr`) and the rank-deficient least squares behind `\` (`laic1`, `tzrzf`,
   `ormrz`), symmetric indefinite factorizations (Bunch-Kaufman's `sytrf`/`sytrs` and their
   rook variants: LAPACK's `dsytf2` ported) and singular values (`gesdd`, `gesvd`, by
-  Jacobi's method). Reference algorithms, unblocked. An array argument is a `MemoryRef` where the
+  Jacobi's method). Products of matrices are made by copied blocks and tiles, as GotoBLAS's;
+  the rest are reference algorithms, unblocked. An array argument is a `MemoryRef` where the
   pointer's memory is known, else the pointer; outputs are written through. Results agree
   with an optimized BLAS's within rounding (the order of sums differs). Vectors of eigen- and
   singular values agree up to their signs (phases, of complex ones). Not yet: nonsymmetric
